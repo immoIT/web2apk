@@ -35,11 +35,46 @@ import java.util.concurrent.Executors
 @androidx.annotation.OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
     private val themePrefs by lazy { getSharedPreferences("bolt_ui", MODE_PRIVATE) }
+    private data class UiTheme(val name: String, val primary: String, val light: String, val lightSurface: String, val dark: String, val darkSurface: String, val prefersDark: Boolean)
+    private val themes = listOf(
+        UiTheme("Default", "#0d6efd", "#ffffff", "#f8f9fa", "#212529", "#2b3035", false),
+        UiTheme("Cerulean", "#2fa4e7", "#ffffff", "#eaf6fd", "#172b3b", "#243b4c", false),
+        UiTheme("Cosmo", "#2780e3", "#ffffff", "#f4f5f7", "#202832", "#303945", false),
+        UiTheme("Cyborg", "#2a9fd6", "#ffffff", "#f2f7fa", "#060606", "#1a1a1a", true),
+        UiTheme("Darkly", "#375a7f", "#ffffff", "#eef3f7", "#222222", "#303030", true),
+        UiTheme("Flatly", "#2c3e50", "#ffffff", "#edf2f4", "#192a36", "#273e4f", false),
+        UiTheme("Journal", "#a52b3d", "#ffffff", "#f8f4ef", "#272129", "#382d38", false),
+        UiTheme("Litera", "#4582ec", "#ffffff", "#f5f7fb", "#202632", "#303a49", false),
+        UiTheme("Lumen", "#158cba", "#ffffff", "#f0f7fa", "#202f37", "#30434d", false),
+        UiTheme("Lux", "#1a1a1a", "#ffffff", "#f7f7f7", "#101010", "#222222", false),
+        UiTheme("Materia", "#2196f3", "#ffffff", "#f4f6f8", "#20242a", "#30363e", false),
+        UiTheme("Minty", "#28876e", "#ffffff", "#eff9f5", "#17362d", "#24493e", false),
+        UiTheme("Morph", "#3783c4", "#d9e3f1", "#e6eef8", "#202b3d", "#303f54", false),
+        UiTheme("Pulse", "#593196", "#ffffff", "#f6f1fa", "#22182f", "#332445", false),
+        UiTheme("Quartz", "#7639a4", "#f3e6ff", "#fbf4ff", "#24152f", "#372044", false),
+        UiTheme("Sandstone", "#645d4f", "#fcfaf5", "#f1ede4", "#2d2a24", "#403b32", false),
+        UiTheme("Simplex", "#d9230f", "#ffffff", "#f6f5f4", "#27211f", "#3a2e29", false),
+        UiTheme("Sketchy", "#353535", "#fffef8", "#f5f2e7", "#232323", "#333333", false),
+        UiTheme("Slate", "#607a93", "#ffffff", "#eff3f6", "#272b30", "#3a4149", true),
+        UiTheme("Solar", "#b58900", "#fdf6e3", "#eee8d5", "#002b36", "#073642", true),
+        UiTheme("Spacelab", "#446e9b", "#ffffff", "#eef3f8", "#222e3a", "#324456", false),
+        UiTheme("Superhero", "#df691a", "#ffffff", "#f0f3f7", "#2b3e50", "#4e5d6c", true),
+        UiTheme("United", "#b83c09", "#ffffff", "#fff4ef", "#2c1e19", "#442d26", false),
+        UiTheme("Vapor", "#6f42c1", "#f5ecff", "#eee0ff", "#190831", "#2c174c", true),
+        UiTheme("Yeti", "#008cba", "#ffffff", "#edf7fa", "#182a33", "#2a3e49", false),
+        UiTheme("Zephyr", "#3459e6", "#ffffff", "#f0f4ff", "#20283a", "#343e54", false)
+    )
     private var darkMode = false
-    private val bg get() = if (darkMode) Color.rgb(33,37,41) else Color.WHITE
-    private val surface get() = if (darkMode) Color.rgb(43,48,53) else Color.rgb(248,249,250)
-    private val lineColor get() = if (darkMode) Color.rgb(59,65,70) else Color.rgb(222,226,230)
-    private val accent = Color.rgb(13,110,253)
+    private var selectedTheme = themes.first()
+    private fun color(hex: String) = Color.parseColor(hex)
+    private val bg get() = color(if (darkMode) selectedTheme.dark else selectedTheme.light)
+    private val surface get() = color(if (darkMode) selectedTheme.darkSurface else selectedTheme.lightSurface)
+    private val lineColor get() = androidx.core.graphics.ColorUtils.blendARGB(surface, white, if (darkMode) .16f else .13f)
+    private val accent get() = color(selectedTheme.primary).let { primary ->
+        if (darkMode && selectedTheme.name != "Default" && androidx.core.graphics.ColorUtils.calculateContrast(primary,bg) < 3.0)
+            androidx.core.graphics.ColorUtils.blendARGB(primary,Color.WHITE,.42f) else primary
+    }
+    private fun readableOn(base: Int) = if (androidx.core.graphics.ColorUtils.calculateLuminance(base) > .40) Color.rgb(25,30,35) else Color.WHITE
     private val info = Color.rgb(13,202,240)
     private val success = Color.rgb(25,135,84)
     private val danger = Color.rgb(220,53,69)
@@ -76,7 +111,8 @@ class MainActivity : AppCompatActivity() {
         (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        darkMode = themePrefs.getBoolean("dark", false)
+        selectedTheme = themes.firstOrNull { it.name == themePrefs.getString("theme_name", "Default") } ?: themes.first()
+        darkMode = themePrefs.getBoolean("dark", selectedTheme.prefersDark)
         delegate.localNightMode = if (darkMode) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
         super.onCreate(savedInstanceState)
         section = savedInstanceState?.getString("section") ?: "Dashboard"
@@ -175,7 +211,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 textSize = 15f
                 background = selectable(if (section == name) accent else bg, true)
-                setTextColor(if (section == name) Color.WHITE else white)
+                setTextColor(if (section == name) readableOn(accent) else white)
                 layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply {
                     setMargins(0, dp(4), 0, dp(4))
                 }
@@ -233,7 +269,7 @@ class MainActivity : AppCompatActivity() {
         }
     private fun button(value: String, click: () -> Unit): Button = Button(this).apply {
         text = value; isAllCaps = false; textSize = if (isTv) 16f else 14f
-        setTextColor(Color.WHITE); background = selectable(accent); backgroundTintList = null
+        setTextColor(readableOn(accent)); background = selectable(accent); backgroundTintList = null
         minimumHeight = dp(42); minHeight = dp(42); minWidth = dp(48); isFocusable = true
         setPadding(dp(13), dp(5), dp(13), dp(5))
         layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(4), dp(3), dp(4), dp(3)) }
@@ -470,7 +506,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun renderNode(parent: LinearLayout,n: DriveNode,depth: Int) {
         val card=LinearLayout(this).apply {
-            orientation=LinearLayout.VERTICAL; background=round(if(darkMode) surface else Color.rgb(248,249,250),lineColor,8)
+            orientation=LinearLayout.VERTICAL; background=round(surface,lineColor,8)
             setPadding(dp(6),dp(3),dp(6),dp(3))
             layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(5); leftMargin=dp(if(depth>0) 9 else 0) }
         }
@@ -485,15 +521,10 @@ class MainActivity : AppCompatActivity() {
         name.addView(label(n.name,if (isTv) 16 else 14,white,true).apply { maxLines=2;ellipsize=TextUtils.TruncateAt.END })
         name.addView(label(if(n.folder) n.children.size.toString()+" items" else displayBytes(n.size),12,muted))
         r.addView(name,LinearLayout.LayoutParams(0,-2,1f))
-        if(n.folder) r.addView(iconButton(if(n.id in expandedFolders) "⌃" else "⌄","Expand or collapse folder",muted) { openNode(n) })
-        else if(n.playable) r.addView(iconButton("▶","Play file",accent) { openNode(n) })
-        r.addView(iconButton("⋯","File options",muted) { fileOptions(n) })
+        if(!n.folder && n.playable) r.addView(iconButton("▶","Play file",accent) { openNode(n) })
+        r.addView(iconButton("⋮",if(n.folder) "Folder options" else "File options",muted) { fileOptions(n) })
         card.addView(r)
         if(n.folder && (n.id in expandedFolders || filter.isNotBlank())) {
-            if(depth==0) {
-                val opts=button("AUTO EXTRACTION") { fileOptions(n) }.apply { textSize=11f; minHeight=dp(35);setTextColor(accent);background=selectable(bg,true) }
-                card.addView(opts)
-            }
             n.children.filter { matches(it) }.forEach { renderNode(card,it,depth+1) }
         }
         parent.addView(card)
@@ -531,7 +562,6 @@ class MainActivity : AppCompatActivity() {
     private fun fileOptions(n: DriveNode) {
         val choices = mutableListOf<Pair<String, () -> Unit>>()
         if (n.folder) {
-            choices.add("Open folder" to { openNode(n) })
             choices.add("Toggle folder lock" to { confirm("Change folder lock?", n.name) {
                 action("/toggle_lock", BoltApi.json("folder_id" to n.id)) { refreshLibrary() }
             } })
@@ -553,8 +583,76 @@ class MainActivity : AppCompatActivity() {
         choices.add("Delete from Drive" to { confirm("Delete permanently from library?", n.name) {
             action("/delete_file", BoltApi.json("file_id" to n.id)) { toast("Deleted"); refreshLibrary() }
         } })
-        AlertDialog.Builder(this).setTitle(n.name).setItems(choices.map { it.first }.toTypedArray()) { _, index -> choices[index].second() }
-            .setNegativeButton("Close", null).show()
+        val wrap=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL;setPadding(dp(18),dp(14),dp(18),dp(14));background=round(bg,lineColor,20)
+        }
+        val top=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL }
+        val labels=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        labels.addView(label(if(n.folder) "FOLDER ACTIONS" else "FILE ACTIONS",11,accent,true))
+        labels.addView(label(n.name,18,white,true).apply { maxLines=2;ellipsize=TextUtils.TruncateAt.END })
+        top.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
+        val dialog=AlertDialog.Builder(this).setView(wrap).create()
+        top.addView(iconButton("×","Close actions") { dialog.dismiss() })
+        wrap.addView(top)
+        wrap.addView(View(this).apply {setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)).apply {bottomMargin=dp(9)})
+        val list=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL}
+        val symbols=mapOf("Toggle folder lock" to "▣","Start auto extraction" to "▶","Stop auto extraction" to "■","Play" to "▶","Download to device" to "↓","Extract audio" to "♫","Extract subtitles" to "CC","Upload subtitle URL" to "↑","Delete from Drive" to "×")
+        val descriptions=mapOf("Toggle folder lock" to "Show or hide this folder","Start auto extraction" to "Extract audio and subtitles automatically","Stop auto extraction" to "End background extraction","Play" to "Open in native player","Download to device" to "Save a local copy","Extract audio" to "Create external audio tracks","Extract subtitles" to "Create subtitle files","Upload subtitle URL" to "Import a subtitle","Delete from Drive" to "Permanently remove this item")
+        for((name,run) in choices) {
+            val tone=when(name) {"Delete from Drive","Stop auto extraction"->danger;"Start auto extraction","Play"->success;else->accent}
+            val item=LinearLayout(this).apply {
+                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+                setPadding(dp(10),dp(8),dp(10),dp(8));background=selectable(surface,true)
+                isFocusable=true;isClickable=true;contentDescription=name
+                setOnClickListener {dialog.dismiss();run()}
+            }
+            item.addView(label(symbols[name] ?: "›",18,tone,true).apply {
+                gravity=Gravity.CENTER;background=round(androidx.core.graphics.ColorUtils.blendARGB(surface,tone,.14f),null,12)
+            },LinearLayout.LayoutParams(dp(45),dp(45)))
+            val body=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(dp(9),0,dp(6),0)}
+            body.addView(label(name,15,if(name=="Delete from Drive") danger else white,true))
+            body.addView(label(descriptions[name].orEmpty(),12,muted))
+            item.addView(body,LinearLayout.LayoutParams(0,-2,1f))
+            item.addView(label("›",22,muted))
+            list.addView(item,LinearLayout.LayoutParams(-1,-2).apply {bottomMargin=dp(7)})
+        }
+        val sc=ScrollView(this).apply {addView(list,FrameLayout.LayoutParams(-1,-2))}
+        wrap.addView(sc,LinearLayout.LayoutParams(-1,minOf(dp(choices.size*76), (resources.displayMetrics.heightPixels*.60f).toInt())))
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels-dp(24),dp(if(wide) 540 else 440)),-2)
+    }
+    private fun chooseTheme() {
+        val wrap=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(dp(15),dp(12),dp(15),dp(12));background=round(bg,lineColor,18)}
+        val dialog=AlertDialog.Builder(this).setView(wrap).create()
+        val heading=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+        heading.addView(label("Choose a theme",20,white,true),LinearLayout.LayoutParams(0,-2,1f))
+        heading.addView(iconButton("×","Close themes") {dialog.dismiss()})
+        wrap.addView(heading)
+        val list=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL}
+        for(theme in themes) {
+            val picked=theme.name==selectedTheme.name
+            val item=LinearLayout(this).apply {
+                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(10),dp(9),dp(10),dp(9))
+                background=selectable(surface,true);isFocusable=true;isClickable=true;contentDescription=theme.name+if(picked) ", selected" else ""
+                setOnClickListener {
+                    themePrefs.edit().putString("theme_name",theme.name).putBoolean("dark",theme.prefersDark).apply()
+                    dialog.dismiss();recreate()
+                }
+            }
+            val sample=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;background=round(color(theme.light),lineColor,6);setPadding(dp(3),dp(3),dp(3),dp(3))}
+            sample.addView(View(this).apply {background=round(color(theme.primary),null,4)},LinearLayout.LayoutParams(dp(20),dp(24)))
+            sample.addView(View(this).apply {background=round(color(theme.darkSurface),null,4)},LinearLayout.LayoutParams(dp(20),dp(24)).apply {leftMargin=dp(3)})
+            item.addView(sample)
+            item.addView(label(theme.name,16,white,true).apply {setPadding(dp(12),0,0,0)},LinearLayout.LayoutParams(0,-2,1f))
+            item.addView(label(if(picked) "Selected" else "›",12,if(picked) accent else muted,true))
+            list.addView(item,LinearLayout.LayoutParams(-1,-2).apply {bottomMargin=dp(6)})
+        }
+        val sc=ScrollView(this).apply {addView(list,FrameLayout.LayoutParams(-1,-2))}
+        wrap.addView(sc,LinearLayout.LayoutParams(-1,(resources.displayMetrics.heightPixels*.65f).toInt()))
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels-dp(24),dp(500)),-2)
     }
     private fun uploadSubtitle(n: DriveNode) {
         val field = input("https://…", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
@@ -751,6 +849,13 @@ class MainActivity : AppCompatActivity() {
     private fun renderSettings() {
         val panel=card()
         sectionHeader(panel,"⚙","Settings")
+        panel.addView(label("Appearance",16,white,true))
+        panel.addView(button("Theme  •  "+selectedTheme.name+"    ›") { chooseTheme() }.apply {
+            setTextColor(white);background=selectable(surface,true);gravity=Gravity.CENTER_VERTICAL or Gravity.START
+            layoutParams=LinearLayout.LayoutParams(-1,dp(52)).apply {bottomMargin=dp(4)}
+        })
+        panel.addView(label("26 native themes · Light / dark toggle",12,muted))
+        panel.addView(View(this).apply {setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)))
         panel.addView(label("Extraction Settings",15,white,true))
         val extract=Switch(this).apply {
             text="Convert AC3/DTS/TrueHD to M4A";setTextColor(white);isChecked=themePrefs.getBoolean("convert_audio",false)

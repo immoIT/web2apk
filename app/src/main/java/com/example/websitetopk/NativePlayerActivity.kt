@@ -40,7 +40,6 @@ class NativePlayerActivity : AppCompatActivity() {
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
     private lateinit var status: TextView
-    private lateinit var audioBtn: Button
     private lateinit var subBtn: Button
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var id: String
@@ -96,6 +95,18 @@ class NativePlayerActivity : AppCompatActivity() {
             background=glass();backgroundTintList=null;minHeight=dp(38);minWidth=dp(40);minimumWidth=dp(40);minimumHeight=dp(38)
             setOnClickListener { finish() }
         }
+        val settingsControl=playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)
+        if(settingsControl!=null) {
+            settingsControl.setOnClickListener { showPlayerSettings() }
+            settingsControl.contentDescription="Player settings"
+        } else {
+            val gear=Button(this).apply {
+                text="⚙";contentDescription="Player settings";setTextColor(Color.WHITE);textSize=18f
+                background=glass();backgroundTintList=null;minimumWidth=dp(40);minWidth=dp(40)
+                setOnClickListener {showPlayerSettings()}
+            }
+            head.addView(gear,LinearLayout.LayoutParams(dp(42),dp(40)))
+        }
         head.addView(close,LinearLayout.LayoutParams(dp(42),dp(40)))
         root.addView(head,FrameLayout.LayoutParams(-1,-2,Gravity.TOP).apply { setMargins(dp(10),dp(8),dp(10),0) })
         val actions=LinearLayout(this).apply {
@@ -109,7 +120,6 @@ class NativePlayerActivity : AppCompatActivity() {
             setOnClickListener{f()}
             actions.addView(this,LinearLayout.LayoutParams(0,dp(40),1f).apply {setMargins(dp(3),dp(2),dp(3),dp(2))})
         }
-        audioBtn=action("Audio"){chooseAudio()}
         subBtn=action("Subtitles"){chooseSubtitles()}
         action("Fit / Fill") {
             playerView.resizeMode=if(playerView.resizeMode==androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT)
@@ -157,7 +167,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun prepare(position: Long, shouldPlay: Boolean) {
         if (isFinishing) return
         val p = player ?: createPlayer().also { player = it; playerView.player = it }
-        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.1")
+        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.3")
             .setConnectTimeoutMs(15_000).setReadTimeoutMs(45_000)
         val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
         val videoItem = MediaItem.fromUri(BoltApi.stream(id))
@@ -184,7 +194,6 @@ class NativePlayerActivity : AppCompatActivity() {
         p.setMediaSource(source, position.coerceAtLeast(0L))
         p.prepare()
         p.playWhenReady = shouldPlay
-        audioBtn.text = if (audio == null) "Audio · D" else "Audio · EXT"
         subBtn.text = if (subtitle == null) "SUBS · Off" else "SUBS · On"
     }
 
@@ -200,14 +209,50 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun showPlayerSettings() {
+        val currentAudio=audio?.optString("name") ?: "Original audio"
+        val speed=player?.playbackParameters?.speed ?: 1f
+        val options=arrayOf("Audio track  •  "+currentAudio,"Playback speed  •  "+speed+"×")
+        AlertDialog.Builder(this).setTitle("Player settings").setItems(options){_,index->
+            if(index==0) chooseAudio() else choosePlaybackSpeed()
+        }.setNegativeButton("Close",null).show()
+    }
+    private fun choosePlaybackSpeed() {
+        val p=player ?: return
+        val values=floatArrayOf(.25f,.5f,.75f,1f,1.25f,1.5f,1.75f,2f)
+        AlertDialog.Builder(this).setTitle("Playback speed").setSingleChoiceItems(values.map { "${it}×" }.toTypedArray(),
+            values.indexOf(p.playbackParameters.speed)){dialog,which->
+            p.setPlaybackSpeed(values[which]);dialog.dismiss()
+        }.setNegativeButton("Cancel",null).show()
+    }
     private fun chooseAudio() {
         if (!loadedOptions) { Toast.makeText(this, "Loading audio tracks…", Toast.LENGTH_SHORT).show(); return }
-        val labels = listOf("Original audio") + audioTracks.map { it.optString("name") }
-        AlertDialog.Builder(this).setTitle("Audio track").setSingleChoiceItems(labels.toTypedArray(),
-            if (audio == null) 0 else audioTracks.indexOf(audio) + 1) { dialog, which ->
-            savePosition(); audio = if (which == 0) null else audioTracks[which - 1]
-            prepare(resumeMs, playWhenReady); dialog.dismiss()
-        }.setNegativeButton("Cancel", null).show()
+        val embedded=if(audio==null) player?.currentTracks?.groups.orEmpty().filter { it.type==C.TRACK_TYPE_AUDIO }.flatMap { group ->
+            (0 until group.length).filter { group.isTrackSupported(it) }.map { index -> group to index }
+        } else emptyList()
+        val labels=mutableListOf("Original audio (automatic)")
+        labels.addAll(embedded.mapIndexed { i,(group,index) ->
+            val format=group.getTrackFormat(index)
+            format.label ?: format.language?.takeUnless {it=="und"} ?: "Embedded audio "+(i+1)
+        })
+        labels.addAll(audioTracks.map {it.optString("name")})
+        val chosen=if(audio!=null) 1+embedded.size+audioTracks.indexOf(audio) else {
+            val trackOverride=player?.trackSelectionParameters?.overrides?.values?.firstOrNull { it.type==C.TRACK_TYPE_AUDIO }
+            if(trackOverride==null) 0 else embedded.indexOfFirst { (g,i)->g.mediaTrackGroup==trackOverride.mediaTrackGroup && i in trackOverride.trackIndices }+1
+        }
+        AlertDialog.Builder(this).setTitle("Audio track").setSingleChoiceItems(labels.toTypedArray(),chosen){dialog,which->
+            val p=player
+            if(which in 1..embedded.size && p!=null) {
+                val (group,index)=embedded[which-1]
+                p.trackSelectionParameters=p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .addOverride(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup,index)).build()
+            } else {
+                val next=if(which==0) null else audioTracks[which-embedded.size-1]
+                if(p!=null) p.trackSelectionParameters=p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
+                if(next!=audio) {savePosition();audio=next;prepare(resumeMs,playWhenReady)}
+            }
+            dialog.dismiss()
+        }.setNegativeButton("Cancel",null).show()
     }
     private fun chooseSubtitles() {
         if (!loadedOptions) { Toast.makeText(this, "Loading subtitles…", Toast.LENGTH_SHORT).show(); return }
