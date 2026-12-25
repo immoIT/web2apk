@@ -2,11 +2,16 @@ package com.example.websitetopk
 
 import android.app.DownloadManager
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.DialogInterface
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import androidx.appcompat.app.AppCompatDelegate
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -29,19 +34,32 @@ import java.util.concurrent.Executors
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
-    private val bg = Color.rgb(12, 18, 30)
-    private val surface = Color.rgb(23, 32, 47)
-    private val accent = Color.rgb(64, 153, 255)
-    private val muted = Color.rgb(166, 181, 201)
-    private val white = Color.rgb(236, 242, 250)
+    private val themePrefs by lazy { getSharedPreferences("bolt_ui", MODE_PRIVATE) }
+    private var darkMode = false
+    private val bg get() = if (darkMode) Color.rgb(33,37,41) else Color.WHITE
+    private val surface get() = if (darkMode) Color.rgb(43,48,53) else Color.rgb(248,249,250)
+    private val lineColor get() = if (darkMode) Color.rgb(59,65,70) else Color.rgb(222,226,230)
+    private val accent = Color.rgb(13,110,253)
+    private val info = Color.rgb(13,202,240)
+    private val success = Color.rgb(25,135,84)
+    private val danger = Color.rgb(220,53,69)
+    private val muted get() = if (darkMode) Color.rgb(173,181,189) else Color.rgb(108,117,125)
+    private val white get() = if (darkMode) Color.rgb(222,226,230) else Color.rgb(33,37,41)
+    private val expandedFolders = mutableSetOf<String>()
+    private var libraryPage = 0
+    private var sortOrder = "default"
+    private var taskContainer: LinearLayout? = null
+    private var libraryContainer: LinearLayout? = null
+    private var sidebarContainer: LinearLayout? = null
+    private var menuDialog: AlertDialog? = null
+    private val wide get() = isTv || resources.configuration.screenWidthDp >= 768
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
     private lateinit var scroll: ScrollView
     private lateinit var header: TextView
     private val executor = Executors.newFixedThreadPool(3)
-    private val folders = mutableListOf<DriveNode>()
     private var rootNodes = emptyList<DriveNode>()
-    private var section = "Library"
+    private var section = "Dashboard"
     private var loaded = false
     private var loading = false
     private var includeLocked = false
@@ -52,49 +70,160 @@ class MainActivity : AppCompatActivity() {
     private var started = false
     private var pendingDialog: String? = null
     private val asked = mutableSetOf<String>()
+    private data class TaskViews(val phase: String, val title: TextView, val detail: TextView, val progress: ProgressBar)
+    private val taskViews = mutableMapOf<String, TaskViews>()
     private val isTv: Boolean get() =
         (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        darkMode = themePrefs.getBoolean("dark", false)
+        delegate.localNightMode = if (darkMode) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
         super.onCreate(savedInstanceState)
+        section = savedInstanceState?.getString("section") ?: "Dashboard"
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
-        val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(12), dp(18), dp(7)) }
-        header = label("Bolt Server", 28, white, true)
-        status = label("Connecting to server…", 14, muted)
-        top.addView(header); top.addView(status)
-        root.addView(top)
-        val nav = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val navRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(12), dp(4), dp(12), dp(5)) }
-        for (tab in listOf("Library", "Tasks", "Direct", "Torrent", "YouTube", "Settings")) navRow.addView(button(tab) { navigate(tab) })
-        nav.addView(navRow); root.addView(nav, LinearLayout.LayoutParams(-1, -2))
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = round(bg, lineColor, 0)
+            elevation = dp(2).toFloat()
+        }
+        if (!wide) top.addView(iconButton("☰", "Open menu") { showMenu() })
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.web2apk_icon); scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        }
+        top.addView(logo)
+        val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4),0,0,0) }
+        header = label("BOLT", 19, accent, true).apply { setPadding(0,0,0,0) }
+        val sub = label("DOWNLOADER", 9, muted, true).apply { letterSpacing = 0.14f; setPadding(0,0,0,0) }
+        brand.addView(header); brand.addView(sub)
+        top.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(iconButton(if (darkMode) "☀" else "☾", "Toggle light and dark theme") {
+            themePrefs.edit().putBoolean("dark", !darkMode).apply()
+            recreate()
+        })
+        top.addView(iconButton("⚙", "Settings") { navigate("Settings") })
+        status = label("●", 17, muted, true).apply {
+            contentDescription = "Connecting to server"
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+        }
+        top.addView(status)
+        root.addView(top, LinearLayout.LayoutParams(-1, dp(58)))
+        val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        if (wide) {
+            val sideScroll = ScrollView(this).apply { isFillViewport = true; setBackgroundColor(surface) }
+            sidebarContainer = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(11), dp(16), dp(11), dp(16))
+            }
+            sideScroll.addView(sidebarContainer, FrameLayout.LayoutParams(-1, -2))
+            body.addView(sideScroll, LinearLayout.LayoutParams(dp(if (isTv) 232 else 210), -1))
+            body.addView(View(this).apply { setBackgroundColor(lineColor) }, LinearLayout.LayoutParams(dp(1), -1))
+            fillSidebar(sidebarContainer!!)
+        }
         scroll = ScrollView(this).apply { isFillViewport = true }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (isTv) 28 else 16), dp(10), dp(if (isTv) 28 else 16), dp(22))
+            setPadding(dp(if (wide) 22 else 12), dp(10), dp(if (wide) 22 else 12), dp(20))
         }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        body.addView(scroll, LinearLayout.LayoutParams(0, -1, 1f))
+        root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         window.statusBarColor = bg; window.navigationBarColor = bg
-        connectSocket()
+        if (!darkMode) window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or (if (android.os.Build.VERSION.SDK_INT >= 26)
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
         render()
+        connectSocket()
         refreshLibrary()
     }
 
-    private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
-    private fun round(color: Int, stroke: Int? = null): GradientDrawable = GradientDrawable().apply {
-        setColor(color); cornerRadius = dp(12).toFloat()
-        if (stroke != null) setStroke(dp(2), stroke)
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("section", section)
+        super.onSaveInstanceState(outState)
     }
-    private fun selectable(): StateListDrawable = StateListDrawable().apply {
-        addState(intArrayOf(android.R.attr.state_pressed), round(Color.rgb(30, 91, 151), accent))
-        addState(intArrayOf(android.R.attr.state_focused), round(Color.rgb(30, 55, 83), accent))
-        addState(intArrayOf(), round(surface))
+
+    private val menuEntries = listOf(
+        "Dashboard" to "Dashboard",
+        "Direct" to "Direct Downloader",
+        "Drive" to "Drive Link Generator",
+        "YouTube" to "YouTube Downloader",
+        "Torrent" to "Torrent Downloader",
+        "Library" to "Library",
+        "Tasks" to "Active Tasks"
+    )
+    private fun fillSidebar(sidebar: LinearLayout) {
+        sidebar.removeAllViews()
+        for ((i, entry) in menuEntries.withIndex()) {
+            if (i == 5) sidebar.addView(label("SHORTCUTS", 12, muted, true).apply {
+                setPadding(dp(5), dp(18), 0, dp(5))
+            })
+            val name = entry.first
+            val glyph = when(name) {
+                "Dashboard" -> "◉"; "Direct" -> "↗"; "Drive" -> "G";
+                "YouTube" -> "▶"; "Torrent" -> "∩"; "Library" -> "▣"; else -> "≡"
+            }
+            val b = button(glyph + "  " + entry.second) {
+                menuDialog?.dismiss(); navigate(name)
+            }.apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                textSize = 15f
+                background = selectable(if (section == name) accent else bg, true)
+                setTextColor(if (section == name) Color.WHITE else white)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply {
+                    setMargins(0, dp(4), 0, dp(4))
+                }
+            }
+            sidebar.addView(b)
+        }
+        val lastId=themePrefs.getString("last_id",null)
+        val lastTitle=themePrefs.getString("last_title",null)
+        if(lastId!=null && lastTitle!=null) {
+            val last=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(8));background=round(surface,lineColor,8);isFocusable=true;isClickable=true
+                setOnClickListener { menuDialog?.dismiss();startActivity(Intent(this@MainActivity,NativePlayerActivity::class.java).putExtra("id",lastId).putExtra("title",lastTitle)) }
+            }
+            last.addView(label("LAST PLAYED",10,muted,true))
+            last.addView(label(lastTitle,13,white).apply {maxLines=1;ellipsize=TextUtils.TruncateAt.END})
+            sidebar.addView(last,LinearLayout.LayoutParams(-1,-2).apply {topMargin=dp(12)})
+        }
+    }
+
+    private fun showMenu() {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg); setPadding(dp(15),dp(12),dp(15),dp(16)) }
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bar.addView(label("Menu", 22, white, true), LinearLayout.LayoutParams(0,-2,1f))
+        bar.addView(iconButton("×","Close menu") { menuDialog?.dismiss() })
+        wrap.addView(bar)
+        val sc = ScrollView(this).apply { isFillViewport = true }
+        val items = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fillSidebar(items)
+        sc.addView(items, FrameLayout.LayoutParams(-1,-2))
+        wrap.addView(sc, LinearLayout.LayoutParams(-1,0,1f))
+        val dialog = AlertDialog.Builder(this).setView(wrap).create()
+        menuDialog = dialog
+        dialog.setOnDismissListener { menuDialog = null }
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.window?.setLayout(-1,-1)
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
+    private fun round(color: Int, stroke: Int? = null, radius: Int = 9): GradientDrawable = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat()
+        if (stroke != null) setStroke(dp(1), stroke)
+    }
+    private fun selectable(base: Int = surface, outline: Boolean = false): StateListDrawable = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_pressed), round(if (outline) surface else base, accent))
+        addState(intArrayOf(android.R.attr.state_focused), GradientDrawable().apply {
+            setColor(base); cornerRadius = dp(9).toFloat(); setStroke(dp(3), accent)
+        })
+        addState(intArrayOf(), round(base, if(outline) lineColor else null))
     }
     private fun label(value: String, size: Int = 16, color: Int = white, bold: Boolean = false) =
         TextView(this).apply {
@@ -103,28 +232,63 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(3), dp(4), dp(3), dp(4))
         }
     private fun button(value: String, click: () -> Unit): Button = Button(this).apply {
-        text = value; isAllCaps = false; textSize = if (isTv) 17f else 14f
-        setTextColor(white); background = selectable(); minHeight = dp(48)
-        minWidth = dp(90); isFocusable = true
-        setPadding(dp(15), dp(6), dp(15), dp(6))
-        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+        text = value; isAllCaps = false; textSize = if (isTv) 16f else 14f
+        setTextColor(Color.WHITE); background = selectable(accent); backgroundTintList = null
+        minimumHeight = dp(42); minHeight = dp(42); minWidth = dp(48); isFocusable = true
+        setPadding(dp(13), dp(5), dp(13), dp(5))
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(4), dp(3), dp(4), dp(3)) }
         setOnClickListener { click() }
     }
+    private fun iconButton(value: String, description: String, color: Int = white, click: () -> Unit): Button =
+        button(value, click).apply {
+            contentDescription = description; setTextColor(color); textSize = 19f
+            background = selectable(bg, true); minWidth = dp(42); minHeight = dp(42)
+            minimumWidth = dp(42); minimumHeight = dp(42)
+            setPadding(dp(7), 0, dp(7), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { setMargins(dp(2),dp(2),dp(2),dp(2)) }
+        }
     private fun card(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL; background = round(surface)
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(5), 0, dp(5)) }
+        orientation = LinearLayout.VERTICAL; background = round(if (darkMode) surface else bg, lineColor, 16)
+        setPadding(dp(12), dp(10), dp(12), dp(10)); elevation = dp(1).toFloat()
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(7), 0, dp(7)) }
+    }
+    private fun sectionHeader(parent: LinearLayout, glyph: String, title: String, color: Int = accent): LinearLayout {
+        val heading = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(0,dp(3),0,dp(7))
+        }
+        heading.addView(label(glyph, 18, color, true))
+        heading.addView(label(title, 17, white, true), LinearLayout.LayoutParams(0,-2,1f))
+        parent.addView(heading)
+        parent.addView(View(this).apply { setBackgroundColor(lineColor) }, LinearLayout.LayoutParams(-1,dp(1)))
+        return heading
     }
     private fun row(parent: LinearLayout, vararg children: View) {
         val horizontal = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         children.forEach { r.addView(it) }; horizontal.addView(r); parent.addView(horizontal)
     }
     private fun input(hintValue: String, initial: String = "", type: Int = InputType.TYPE_CLASS_TEXT): EditText = EditText(this).apply {
-        setText(initial); hint = hintValue; inputType = type; setSingleLine(true); textSize = 16f
-        setTextColor(white); setHintTextColor(muted); setPadding(dp(12), dp(9), dp(12), dp(9))
-        background = round(surface, Color.rgb(64, 77, 94)); minHeight = dp(48)
+        setText(initial); hint = hintValue; inputType = type; setSingleLine(true); textSize = 15f
+        setTextColor(white); setHintTextColor(muted); setPadding(dp(10), dp(8), dp(10), dp(8))
+        background = round(bg, lineColor, 6); minHeight = dp(44)
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(5), 0, dp(5)) }
+    }
+    private fun pasteTo(field: EditText) {
+        val clip = (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
+        if (clip != null && clip.itemCount > 0) field.setText(clip.getItemAt(0).coerceToText(this))
+        else toast("Clipboard is empty")
+    }
+    private fun copy(value: String) {
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Bolt link",value))
+        toast("Copied")
+    }
+    private fun inputRow(parent: LinearLayout, field: EditText, actionText: String, actionColor: Int, action: () -> Unit) {
+        val r=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL; setPadding(0,dp(12),0,dp(5)) }
+        r.addView(field, LinearLayout.LayoutParams(0,dp(46),1f))
+        r.addView(iconButton("▤","Paste from clipboard") { pasteTo(field) })
+        r.addView(button(actionText,action).apply { background=selectable(actionColor); minWidth=dp(45) })
+        parent.addView(r)
     }
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     private fun <T> work(job: () -> T, done: (T) -> Unit, failure: ((Throwable) -> Unit)? = null) {
@@ -139,11 +303,17 @@ class MainActivity : AppCompatActivity() {
     }
     private fun navigate(name: String) {
         section = name; scroll.scrollTo(0, 0); render()
-        if (name == "Library" && !loaded && !loading) refreshLibrary()
-        if (name == "Tasks") socket?.emit("request_active_downloads")
+        sidebarContainer?.let { fillSidebar(it) }
+        if ((name == "Library" || name == "Dashboard") && !loaded && !loading) refreshLibrary()
+        if (name == "Tasks" || name == "Dashboard") socket?.emit("request_active_downloads")
         if (name == "Settings") fetchSettings()
     }
-    private fun setStatus(message: String) { status.text = if (ram.isBlank()) message else "$message  •  RAM $ram" }
+    private fun setStatus(message: String) {
+        status.text = "●"
+        status.setTextColor(if(message.contains("online",true) || message.contains("synced",true)) success else if(message.contains("offline",true) || message.contains("disconnected",true) || message.contains("unavailable",true)) danger else muted)
+        status.contentDescription = if (ram.isBlank()) message else "$message  •  RAM $ram"
+        status.setOnClickListener { toast(status.contentDescription.toString()) }
+    }
     private fun connectSocket() {
         runCatching {
             val s = IO.socket(Uri.parse(BoltApi.base).toString())
@@ -167,7 +337,7 @@ class MainActivity : AppCompatActivity() {
                 val d = args.firstOrNull() as? JSONObject ?: return@on
                 runOnUiThread {
                     tasks[d.optString("download_id")]?.put("paused", true)
-                    if (section == "Tasks") render()
+                    refreshTaskUi()
                 }
             }
             s.on("download_complete") { args ->
@@ -175,8 +345,8 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     val taskId = d.optString("download_id")
                     tasks.remove(taskId); asked.remove(taskId); toast("Task complete")
-                    if (section == "Tasks") render()
-                    if (section == "Library") refreshLibrary()
+                    refreshTaskUi()
+                    if (section == "Library" || section == "Dashboard") refreshLibrary()
                 }
             }
             s.on("download_error") { args ->
@@ -185,11 +355,11 @@ class MainActivity : AppCompatActivity() {
                     val taskId = d.optString("download_id")
                     tasks.remove(taskId); asked.remove(taskId)
                     toast(d.optString("error", "Task failed").take(180))
-                    if (section == "Tasks") render()
+                    refreshTaskUi()
                 }
             }
             s.on("library_update") {
-                runOnUiThread { if (!isDestroyed && section == "Library" && !loading) refreshLibrary() else loaded = false }
+                runOnUiThread { if (!isDestroyed && (section == "Library" || section == "Dashboard") && !loading) refreshLibrary() else loaded = false }
             }
             s.connect()
         }.onFailure { setStatus("Connection unavailable — refresh to retry") }
@@ -197,74 +367,152 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshLibrary() {
         if (loading) return
-        loading = true; if (section == "Library") render()
+        loading = true
+        refreshLibraryUi()
+        val showLocked = includeLocked
+        val order = sortOrder
         work({
-            val result = BoltApi.obj("/list_files?sort=default&locked=" + (!includeLocked))
+            val result = BoltApi.obj("/list_files?sort=" + order + "&locked=" + (!showLocked))
             (result.optJSONArray("files") ?: JSONArray()).objects().map(DriveNode::parse)
         }, { nodes ->
             rootNodes = nodes; loaded = true; loading = false
-            val ids = folders.map { it.id }; folders.clear()
-            for (id in ids) {
-                val source = folders.lastOrNull()?.children ?: rootNodes
-                val next = source.firstOrNull { it.id == id && it.folder } ?: break
-                folders.add(next)
-            }
             setStatus("Library synced")
-            if (section == "Library") render()
+            refreshLibraryUi()
+            if (showLocked != includeLocked || order != sortOrder) refreshLibrary()
         }, { err ->
             loading = false
             setStatus("Server offline or library unavailable")
-            if (section == "Library") render()
+            refreshLibraryUi()
             toast(err.message?.take(160) ?: "Unable to load library")
         })
         if (socket?.connected() != true) socket?.connect()
     }
+
     private fun render() {
         if (!::content.isInitialized) return
         content.removeAllViews()
+        taskContainer = null; libraryContainer = null; taskViews.clear()
+        val title = menuEntries.firstOrNull { it.first == section }?.second ?: section
+        val crumb = label("Home / " + title, 14, muted).apply { setPadding(dp(2),dp(3),dp(2),dp(11)) }
+        content.addView(crumb)
+        content.addView(View(this).apply { setBackgroundColor(lineColor) }, LinearLayout.LayoutParams(-1,dp(1)))
         when (section) {
-            "Library" -> renderLibrary()
-            "Tasks" -> renderTasks()
+            "Dashboard" -> renderDashboard()
+            "Library" -> { libraryContainer = card(); content.addView(libraryContainer!!); refreshLibraryUi() }
+            "Tasks" -> { taskContainer = card(); content.addView(taskContainer!!); refreshTaskUi() }
             "Direct" -> renderTransferForm(false)
+            "Drive" -> renderDriveForm(content)
             "Torrent" -> renderTransferForm(true)
             "YouTube" -> renderYouTube()
             "Settings" -> renderSettings()
         }
     }
-    private fun renderLibrary() {
-        content.addView(label(if (folders.isEmpty()) "Drive Library" else folders.last().name, 22, white, true))
-        row(content,
-            button("Refresh") { refreshLibrary() },
-            button("Search") { search() },
-            button(if (includeLocked) "Hide locked" else "Show locked") { includeLocked = !includeLocked; refreshLibrary() })
-        if (folders.isNotEmpty()) row(content, button("Back to folder") { folders.removeAt(folders.lastIndex); filter = ""; render() }, button("Folder options") { fileOptions(folders.last()) })
-        if (loading) content.addView(label("Loading library…", color = muted))
-        val nodes = folders.lastOrNull()?.children ?: rootNodes
-        val visible = nodes.filter { filter.isBlank() || it.name.contains(filter, ignoreCase = true) }
-        if (!loading && visible.isEmpty()) content.addView(label(if (!loaded) "Server is offline or starting. Tap Refresh once it is online." else "No matching files.", color = muted))
-        for (n in visible) {
-            val c = card()
-            val main = label(n.name, if (isTv) 19 else 17, white, true).apply {
-                isFocusable = true; isClickable = true; background = selectable()
-                setOnClickListener { openNode(n) }
-            }
-            c.addView(main)
-            c.addView(label(if (n.folder) "${n.children.size} items" else displayBytes(n.size), 14, muted))
-            row(c, button(if (n.folder) "Open" else if (n.playable) "Play" else "Download") { openNode(n) }, button("Options") { fileOptions(n) })
-            content.addView(c)
+
+    private fun renderDashboard() {
+        val tools = LinearLayout(this).apply { orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
+        val left = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val right = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        if (wide) {
+            tools.addView(left, LinearLayout.LayoutParams(0,-2,1f).apply { rightMargin=dp(6) })
+            tools.addView(right, LinearLayout.LayoutParams(0,-2,1f).apply { leftMargin=dp(6) })
+        } else {
+            tools.addView(left,LinearLayout.LayoutParams(-1,-2))
+            tools.addView(right,LinearLayout.LayoutParams(-1,-2))
         }
+        renderTransferForm(false,left)
+        renderDriveForm(right)
+        content.addView(tools)
+        taskContainer = card(); content.addView(taskContainer!!); refreshTaskUi()
+        libraryContainer = card(); content.addView(libraryContainer!!); refreshLibraryUi()
+        if (!wide) content.addView(label("Bolt Downloader Mobile",12,muted).apply { gravity=Gravity.CENTER; setPadding(0,dp(23),0,dp(12)) })
+    }
+
+    private fun refreshLibraryUi() {
+        val target = libraryContainer ?: return
+        val scrollAt = scroll.scrollY
+        val previousFocus = currentFocus?.tag
+        target.removeAllViews()
+        val h = sectionHeader(target,"▣","Library")
+        h.addView(iconButton(if (includeLocked) "○" else "▣",if (includeLocked) "Hide locked folders" else "Unlock hidden folders",danger) {
+            if (includeLocked) { includeLocked=false; libraryPage=0; refreshLibrary() }
+            else unlockFolders()
+        })
+        h.addView(iconButton("↕","Change library sort",muted) {
+            sortOrder = if (sortOrder=="default") "uploaded" else "default"; libraryPage=0; refreshLibrary()
+        })
+        h.addView(iconButton("⌕","Search library",muted) { search() })
+        h.addView(iconButton("↻","Refresh library",accent) { refreshLibrary() })
+        if (loading) {
+            val p=ProgressBar(this).apply { isIndeterminate=true }
+            target.addView(p,LinearLayout.LayoutParams(dp(30),dp(30)).apply { gravity=Gravity.CENTER; topMargin=dp(10) })
+        }
+        val visible=rootNodes.filter { matches(it) }
+        val pageCount=maxOf(1,(visible.size+4)/5)
+        libraryPage=libraryPage.coerceIn(0,pageCount-1)
+        if (!loading && visible.isEmpty()) target.addView(label(if(!loaded) "Server offline or starting. Tap Refresh when online." else "No matching files.",14,muted).apply { gravity=Gravity.CENTER; setPadding(dp(8),dp(20),dp(8),dp(20)) })
+        visible.drop(libraryPage*5).take(5).forEach { renderNode(target,it,0) }
+        if(pageCount>1) {
+            val nav=LinearLayout(this).apply { gravity=Gravity.CENTER; orientation=LinearLayout.HORIZONTAL }
+            val prev=iconButton("‹","Previous library page",accent) { if(libraryPage>0){libraryPage--;refreshLibraryUi()} }.apply { isEnabled=libraryPage>0 }
+            val next=iconButton("›","Next library page",accent) { if(libraryPage+1<pageCount){libraryPage++;refreshLibraryUi()} }.apply { isEnabled=libraryPage+1<pageCount }
+            nav.addView(prev); nav.addView(label((libraryPage+1).toString()+" / "+pageCount,14,muted,true)); nav.addView(next); target.addView(nav)
+        }
+        scroll.post { scroll.scrollTo(0,scrollAt); if(previousFocus!=null) target.findViewWithTag<View>(previousFocus)?.requestFocus() }
+    }
+    private fun matches(node: DriveNode): Boolean = filter.isBlank() || node.name.contains(filter,true) || node.children.any { matches(it) }
+    private fun unlockFolders() {
+        val a=(2..9).random(); val b=(1..9).random()
+        val field=input("Answer",type=InputType.TYPE_CLASS_NUMBER)
+        AlertDialog.Builder(this).setTitle("Security Check").setMessage("Solve this to reveal hidden folders: "+a+" + "+b+" = ?")
+            .setView(field).setPositiveButton("Unlock") { _,_ ->
+                if(field.text.toString().toIntOrNull()==a+b){includeLocked=true;libraryPage=0;refreshLibrary()} else toast("Incorrect answer")
+            }.setNegativeButton("Cancel",null).show()
+    }
+    private fun renderNode(parent: LinearLayout,n: DriveNode,depth: Int) {
+        val card=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL; background=round(if(darkMode) surface else Color.rgb(248,249,250),lineColor,8)
+            setPadding(dp(6),dp(3),dp(6),dp(3))
+            layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(5); leftMargin=dp(if(depth>0) 9 else 0) }
+        }
+        val r=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL; orientation=LinearLayout.HORIZONTAL }
+        val display=if(n.folder) "▰" else if(n.playable) "▶" else "▤"
+        r.addView(label(display,22,if(n.folder) Color.rgb(255,193,7) else accent,true))
+        val name=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL; isFocusable=true; isClickable=true; background=selectable(surface,true)
+            tag="node-"+n.id; setOnClickListener { openNode(n) }
+            setPadding(dp(4),dp(5),dp(4),dp(5))
+        }
+        name.addView(label(n.name,if (isTv) 16 else 14,white,true).apply { maxLines=2;ellipsize=TextUtils.TruncateAt.END })
+        name.addView(label(if(n.folder) n.children.size.toString()+" items" else displayBytes(n.size),12,muted))
+        r.addView(name,LinearLayout.LayoutParams(0,-2,1f))
+        if(n.folder) r.addView(iconButton(if(n.id in expandedFolders) "⌃" else "⌄","Expand or collapse folder",muted) { openNode(n) })
+        else if(n.playable) r.addView(iconButton("▶","Play file",accent) { openNode(n) })
+        r.addView(iconButton("⋯","File options",muted) { fileOptions(n) })
+        card.addView(r)
+        if(n.folder && (n.id in expandedFolders || filter.isNotBlank())) {
+            if(depth==0) {
+                val opts=button("AUTO EXTRACTION") { fileOptions(n) }.apply { textSize=11f; minHeight=dp(35);setTextColor(accent);background=selectable(bg,true) }
+                card.addView(opts)
+            }
+            n.children.filter { matches(it) }.forEach { renderNode(card,it,depth+1) }
+        }
+        parent.addView(card)
     }
     private fun search() {
         val field = input("Search this folder", filter)
         AlertDialog.Builder(this).setTitle("Search library").setView(field)
-            .setPositiveButton("Search") { _, _ -> filter = field.text.toString().trim(); render() }
-            .setNeutralButton("Clear") { _, _ -> filter = ""; render() }
+            .setPositiveButton("Search") { _, _ -> filter = field.text.toString().trim(); libraryPage=0; refreshLibraryUi() }
+            .setNeutralButton("Clear") { _, _ -> filter = ""; libraryPage=0; refreshLibraryUi() }
             .setNegativeButton("Cancel", null).show()
     }
     private fun openNode(n: DriveNode) {
-        if (n.folder) { folders.add(n); filter = ""; scroll.scrollTo(0, 0); render() }
-        else if (n.playable) startActivity(Intent(this, NativePlayerActivity::class.java).putExtra("id", n.id).putExtra("title", n.name))
-        else saveFile(n)
+        if (n.folder) {
+            if(!expandedFolders.add(n.id)) expandedFolders.remove(n.id)
+            refreshLibraryUi()
+        } else if(n.playable) {
+            themePrefs.edit().putString("last_id",n.id).putString("last_title",n.name).apply()
+            startActivity(Intent(this,NativePlayerActivity::class.java).putExtra("id",n.id).putExtra("title",n.name))
+        } else saveFile(n)
     }
     private fun saveFile(n: DriveNode) {
         if (n.folder) return
@@ -288,7 +536,7 @@ class MainActivity : AppCompatActivity() {
                 action("/toggle_lock", BoltApi.json("folder_id" to n.id)) { refreshLibrary() }
             } })
             choices.add("Start auto extraction" to { confirm("Start auto extraction?", n.name) {
-                action("/auto_extract_folder/start", BoltApi.json("root_folder_id" to n.id, "root_folder_name" to n.name, "convert_hq" to false)) { navigate("Tasks") }
+                action("/auto_extract_folder/start", BoltApi.json("root_folder_id" to n.id, "root_folder_name" to n.name, "convert_hq" to themePrefs.getBoolean("convert_audio",false))) { navigate("Tasks") }
             } })
             choices.add("Stop auto extraction" to { confirm("Stop auto extraction?", n.name) {
                 action("/auto_extract_folder/stop", BoltApi.json("root_folder_id" to n.id)) { toast("Stop requested") }
@@ -297,7 +545,7 @@ class MainActivity : AppCompatActivity() {
             if (n.playable) choices.add("Play" to { openNode(n) })
             choices.add("Download to device" to { saveFile(n) })
             if (n.playable) {
-                choices.add("Extract audio" to { action("/extract_audio_manual", BoltApi.json("file_id" to n.id, "filename" to n.name, "convert_hq" to false)) { navigate("Tasks") } })
+                choices.add("Extract audio" to { action("/extract_audio_manual", BoltApi.json("file_id" to n.id, "filename" to n.name, "convert_hq" to themePrefs.getBoolean("convert_audio",false))) { navigate("Tasks") } })
                 choices.add("Extract subtitles" to { action("/extract_subs_manual", BoltApi.json("file_id" to n.id, "filename" to n.name)) { navigate("Tasks") } })
                 choices.add("Upload subtitle URL" to { uploadSubtitle(n) })
             }
@@ -328,66 +576,136 @@ class MainActivity : AppCompatActivity() {
         s.emit(event, data); return true
     }
     private fun webUrl(url: String): Boolean = url.startsWith("https://", true) || url.startsWith("http://", true)
-    private fun renderTransferForm(torrent: Boolean) {
-        content.addView(label(if (torrent) "Torrent download" else "Direct download", 22, white, true))
-        val link = input(if (torrent) "Magnet or .torrent URL" else "Direct file URL", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        content.addView(link)
+    private fun renderTransferForm(torrent: Boolean, parent: LinearLayout = content) {
+        val panel=card()
+        sectionHeader(panel,if(torrent) "∩" else "↗", if(torrent) "Torrent Downloader" else "Direct URL Downloader", if(torrent) info else accent)
+        val link = input(if (torrent) "Paste Magnet Link" else "http://example.com/video.mp4", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val extract = CheckBox(this).apply { text = "Extract ZIP after download"; setTextColor(white); isChecked = false }
-        if (!torrent) content.addView(extract)
-        content.addView(button("Start download") {
+        inputRow(panel,link,"↓",if(torrent)info else accent) {
             val url = link.text.toString().trim()
-            val valid = if (torrent) url.startsWith("magnet:", true) || webUrl(url) && url.lowercase().endsWith(".torrent") else webUrl(url)
-            if (!valid) { toast("Enter a valid URL"); return@button }
-            if (emit("start_download", BoltApi.json("url" to url, "mode" to if (torrent) "torrent" else "direct", "filename_mode" to "auto", "extract_zip" to (!torrent && extract.isChecked)))) navigate("Tasks")
-        })
-        content.addView(label("Only download content you have permission to access.", 13, muted))
+            val valid = if (torrent) url.startsWith("magnet:", true) || webUrl(url) && Uri.parse(url).path.orEmpty().lowercase().endsWith(".torrent") else webUrl(url)
+            if (!valid) { toast("Enter a valid URL"); return@inputRow }
+            if (emit("start_download", BoltApi.json("url" to url, "mode" to if (torrent) "torrent" else "direct", "filename_mode" to "auto", "extract_zip" to (!torrent && extract.isChecked)))) {
+                if(section!="Dashboard") navigate("Tasks") else toast("Task requested — select options in Active Tasks")
+            }
+        }
+        if (!torrent) panel.addView(extract)
+        parent.addView(panel)
+    }
+    private fun renderDriveForm(parent: LinearLayout) {
+        val panel=card()
+        sectionHeader(panel,"G","Google Drive Link Generator",success)
+        val link=input("Paste Drive Share URL",type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val result=label("",13,muted).apply { visibility=View.GONE;isTextSelectable=true }
+        val copyBtn=button("Copy") { if(result.text.isNotBlank()) copy(result.text.toString()) }.apply {
+            visibility=View.GONE;setTextColor(accent);background=selectable(bg,true)
+        }
+        inputRow(panel,link,"↻",success) {
+            val u=runCatching{ Uri.parse(link.text.toString().trim()) }.getOrNull()
+            val id = if(u?.host.equals("drive.google.com",true)) {
+                val seg=u?.pathSegments.orEmpty()
+                val d=seg.indexOf("d")
+                if(d>=0 && d+1<seg.size) seg[d+1] else u?.getQueryParameter("id")
+            } else null
+            if(id.isNullOrBlank() || !id.matches(Regex("[A-Za-z0-9_-]+"))) {
+                toast("Invalid Google Drive Link");result.visibility=View.GONE;copyBtn.visibility=View.GONE
+            } else {
+                result.text="https://drive.google.com/uc?export=download&id="+Uri.encode(id)
+                result.visibility=View.VISIBLE;copyBtn.visibility=View.VISIBLE
+            }
+        }
+        panel.addView(result);panel.addView(copyBtn)
+        parent.addView(panel)
     }
     private fun renderYouTube() {
-        content.addView(label("YouTube download", 22, white, true))
-        val field = input("Video URL", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        content.addView(field)
-        content.addView(button("Fetch formats") {
+        val panel=card()
+        sectionHeader(panel,"▶","YouTube Downloader",danger)
+        val field = input("Paste YouTube URL", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val result = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        inputRow(panel,field,"⌕",danger) {
             val url = field.text.toString().trim()
-            if (!webUrl(url)) { toast("Enter a valid URL"); return@button }
-            toast("Fetching video information…")
-            action("/youtube/fetch_info", BoltApi.json("url" to url)) { result ->
-                val formats = (result.optJSONArray("formats") ?: JSONArray()).objects()
-                if (formats.isEmpty()) { toast("No formats available"); return@action }
-                AlertDialog.Builder(this).setTitle(result.optString("title", "Choose resolution"))
-                    .setItems(formats.map { it.optString("res") + "  " + it.optString("size") }.toTypedArray()) { _, i ->
-                        action("/youtube/download_and_upload", BoltApi.json("url" to url, "resolution" to formats[i].optString("res"))) { navigate("Tasks") }
-                    }.setNegativeButton("Cancel", null).show()
-            }
-        })
-        content.addView(label("Use only for videos you are authorized to download.", 13, muted))
+            if (!webUrl(url)) { toast("Enter a valid URL"); return@inputRow }
+            result.removeAllViews();result.addView(label("Fetching video formats…",14,muted))
+            work({ BoltApi.obj("/youtube/fetch_info",BoltApi.json("url" to url)) }, { data ->
+                result.removeAllViews()
+                val formats=(data.optJSONArray("formats") ?: JSONArray()).objects()
+                result.addView(label(data.optString("title","Video"),16,white,true))
+                result.addView(label("Duration: "+data.optString("duration","—"),13,muted))
+                result.addView(label("AVAILABLE FORMATS",12,muted,true))
+                for(f in formats) {
+                    val b=button(f.optString("res")+"   "+f.optString("size")+"    ↓") {
+                        confirm("Download this format?",f.optString("res")) {
+                            action("/youtube/download_and_upload", BoltApi.json("url" to url, "resolution" to f.optString("res"))) { navigate("Tasks") }
+                        }
+                    }.apply { setTextColor(white);background=selectable(bg,true);layoutParams=LinearLayout.LayoutParams(-1,dp(44)).apply{bottomMargin=dp(4)} }
+                    result.addView(b)
+                }
+                if(formats.isEmpty())result.addView(label("No formats available",14,muted))
+            }, { err -> result.removeAllViews();result.addView(label(err.message?:"Fetch failed",14,danger)) })
+        }
+        panel.addView(result)
+        panel.addView(label("Use only for videos you are authorized to download.",12,muted))
+        content.addView(panel)
     }
 
     private fun receiveTask(data: JSONObject) {
-        val id = data.optString("download_id")
-        if (id.isBlank()) return
+        val id=data.optString("download_id")
+        if(id.isBlank()) return
         if (!data.has("paused") && tasks[id]?.optBoolean("paused") == true && data.optString("speed") == "Paused") data.put("paused", true)
-        tasks[id] = data
-        if (section == "Tasks") render()
-        if (section == "Tasks" && started && data.optString("phase").startsWith("select_") && id !in asked && pendingDialog == null) showSelection(data)
+        tasks[id]=data
+        val parts=taskViews[id]
+        val phase=data.optString("phase","working")
+        if(parts!=null && parts.phase==phase) updateTaskParts(parts,data)
+        else refreshTaskUi()
+        if((section=="Tasks" || section=="Dashboard") && started && phase.startsWith("select_") && id !in asked && pendingDialog==null) showSelection(data)
     }
-    private fun renderTasks() {
-        content.addView(label("Active tasks", 22, white, true))
-        row(content, button("Refresh tasks") { if (socket?.connected() != true) socket?.connect(); socket?.emit("request_active_downloads") })
-        if (tasks.isEmpty()) content.addView(label("No active tasks.", color = muted))
-        for ((id, data) in tasks) {
-            val c = card()
-            c.addView(label(data.optString("filename", "Task"), 18, white, true))
-            val phase = data.optString("phase", "working")
-            c.addView(label("${data.optString("mode", "")}  •  $phase  •  ${data.optString("speed")}  •  ETA ${data.optString("eta")}", 14, muted))
-            val p = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = data.optDouble("percentage", 0.0).toInt().coerceIn(0, 100) }
-            c.addView(p, LinearLayout.LayoutParams(-1, dp(16)))
-            if (phase.startsWith("select_")) row(c, button("Choose files / tracks") { showSelection(data) })
-            else row(c,
-                button("Pause") { emit("pause_download", BoltApi.json("download_id" to id)) },
-                button("Resume") { emit("resume_download", BoltApi.json("download_id" to id)); data.put("paused", false) })
-            row(c, button("Cancel task") { confirm("Cancel this task?", data.optString("filename")) { if (emit("cancel_download", BoltApi.json("download_id" to id))) { tasks.remove(id); render() } } })
-            content.addView(c)
+    private fun updateTaskParts(parts:TaskViews,data:JSONObject) {
+        parts.title.text=data.optString("filename","Task")
+        parts.detail.text=listOf(data.optString("mode"),data.optString("phase"),data.optString("speed"),"ETA "+data.optString("eta")).filter{it.isNotBlank()}.joinToString("  •  ")
+        parts.progress.progress=data.optDouble("percentage",0.0).toInt().coerceIn(0,100)
+    }
+    private fun refreshTaskUi() {
+        val target=taskContainer ?: return
+        val oldScroll=scroll.scrollY
+        val oldFocus=currentFocus?.tag
+        target.removeAllViews();taskViews.clear()
+        val h=sectionHeader(target,"≡","Active Tasks")
+        h.addView(label(tasks.size.toString(),13,Color.WHITE,true).apply {
+            background=round(accent,null,18);gravity=Gravity.CENTER;setPadding(dp(10),dp(3),dp(10),dp(3))
+        })
+        if(tasks.isEmpty()){
+            val empty=LinearLayout(this).apply {
+                orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
+                background=round(surface,lineColor,9);setPadding(dp(8),dp(15),dp(8),dp(15))
+                layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) }
+            }
+            empty.addView(label("▣",36,muted));empty.addView(label("No active tasks running",14,muted))
+            target.addView(empty)
         }
+        for((id,data) in tasks) {
+            val c=LinearLayout(this).apply {
+                orientation=LinearLayout.VERTICAL;background=round(surface,lineColor,8)
+                setPadding(dp(10),dp(8),dp(8),dp(8))
+                layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) }
+            }
+            val name=label("",15,white,true);val detail=label("",12,muted)
+            val phase=data.optString("phase","working")
+            c.addView(name);c.addView(detail)
+            val p=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+                max=100;progressTintList=android.content.res.ColorStateList.valueOf(accent)
+                progressBackgroundTintList=android.content.res.ColorStateList.valueOf(lineColor)
+            }
+            c.addView(p,LinearLayout.LayoutParams(-1,dp(15)))
+            val parts=TaskViews(phase,name,detail,p);taskViews[id]=parts;updateTaskParts(parts,data)
+            if(phase.startsWith("select_")) row(c,button("Choose items") { showSelection(data) }.apply {tag="select-"+id})
+            else row(c,
+                iconButton("Ⅱ","Pause task",accent) { emit("pause_download",BoltApi.json("download_id" to id)) }.apply {tag="pause-"+id},
+                iconButton("▶","Resume task",success) { emit("resume_download",BoltApi.json("download_id" to id)); data.put("paused",false) }.apply {tag="resume-"+id},
+                iconButton("×","Cancel task",danger) { confirm("Cancel this task?",data.optString("filename")) { if(emit("cancel_download",BoltApi.json("download_id" to id))){tasks.remove(id);refreshTaskUi()} } }.apply{tag="cancel-"+id})
+            if(phase.startsWith("select_")) row(c,iconButton("×","Cancel task",danger) { confirm("Cancel task?",data.optString("filename")) { if(emit("cancel_download",BoltApi.json("download_id" to id))){tasks.remove(id);refreshTaskUi()} } })
+            target.addView(c)
+        }
+        scroll.post { scroll.scrollTo(0,oldScroll);if(oldFocus!=null) target.findViewWithTag<View>(oldFocus)?.requestFocus() }
     }
     private fun showSelection(data: JSONObject) {
         val id = data.optString("download_id")
@@ -431,37 +749,79 @@ class MainActivity : AppCompatActivity() {
         work({ BoltApi.obj("/stream_settings").optJSONObject("settings") ?: JSONObject() }, { settings = it; if (section == "Settings") render() })
     }
     private fun renderSettings() {
-        content.addView(label("Server streaming settings", 22, white, true))
-        content.addView(label(BoltApi.base, 14, muted))
-        content.addView(button("Refresh settings") { fetchSettings() })
-        val data = settings
-        if (data == null) { content.addView(label("Load server settings to edit.", color = muted)); return }
-        val keys = listOf("chunk_size_kb", "max_range_mb", "prefetch_queue_size", "read_timeout")
-        val fields = keys.associateWith { key ->
-            content.addView(label(key.replace('_', ' '), 15))
-            input(key, data.optString(key), InputType.TYPE_CLASS_NUMBER).also { content.addView(it) }
+        val panel=card()
+        sectionHeader(panel,"⚙","Settings")
+        panel.addView(label("Extraction Settings",15,white,true))
+        val extract=Switch(this).apply {
+            text="Convert AC3/DTS/TrueHD to M4A";setTextColor(white);isChecked=themePrefs.getBoolean("convert_audio",false)
+            setOnCheckedChangeListener { _,checked -> themePrefs.edit().putBoolean("convert_audio",checked).apply() }
         }
-        row(content, button("Save") {
-            val payload = JSONObject()
-            for ((key, field) in fields) {
-                val value = field.text.toString().toIntOrNull()
-                if (value == null || value < 0) { toast("Invalid value"); return@button }
-                payload.put(key, value)
+        panel.addView(extract)
+        panel.addView(label("Convert incompatible audio formats during extraction.",12,muted))
+        panel.addView(label("Playback Settings",15,white,true))
+        val start=Switch(this).apply {
+            text="Always Start Videos From Beginning";setTextColor(white);isChecked=themePrefs.getBoolean("start_beginning",false)
+            setOnCheckedChangeListener { _,checked -> themePrefs.edit().putBoolean("start_beginning",checked).apply() }
+        }
+        panel.addView(start)
+        panel.addView(label("When disabled, videos resume from the last closed position.",12,muted))
+        panel.addView(View(this).apply{setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)))
+        panel.addView(label("Streaming Settings",16,white,true))
+        val data=settings
+        if(data==null){panel.addView(button("Load settings"){fetchSettings()});content.addView(panel);return}
+        val keys=listOf("chunk_size_kb","max_range_mb","prefetch_queue_size","connect_timeout","read_timeout","max_retries","retry_chunks","metadata_cache_ttl","metadata_cache_max")
+        val labels=listOf("Chunk Size (KB)","Max Range (MB)","Prefetch Queue","Connect Timeout (s)","Read Timeout (s)","Max Retries","Chunks per Retry","Metadata Cache TTL (s)","Metadata Cache Max")
+        val fields=linkedMapOf<String,EditText>()
+        val presets=listOf(
+            "Low" to intArrayOf(256,16,16,10,10,6,4,300,100),
+            "Balanced" to intArrayOf(512,32,32,10,10,5,4,300,200),
+            "Fast" to intArrayOf(1024,48,32,10,15,5,4,600,300),
+            "Extreme" to intArrayOf(2048,64,64,60,120,20,20,3600,1000)
+        )
+        val buttons=presets.map { (name,values) ->
+            button(name) { keys.forEachIndexed { i,key -> fields[key]?.setText(values[i].toString()) } }
+                .apply { setTextColor(accent);background=selectable(bg,true);textSize=12f }
+        }
+        row(panel,*buttons.toTypedArray())
+        var index=0
+        while(index<keys.size){
+            val pair=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
+            repeat(2){
+                if(index<keys.size){
+                    val key=keys[index]
+                    val c=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(3),0,dp(3),dp(3))}
+                    c.addView(label(labels[index],12,muted,true))
+                    val f=input(key,data.optString(key),InputType.TYPE_CLASS_NUMBER)
+                    fields[key]=f;c.addView(f)
+                    pair.addView(c,LinearLayout.LayoutParams(0,-2,1f))
+                    index++
+                }
             }
-            confirm("Save server streaming settings?", "These values apply to new streams for all users.") {
-                action("/stream_settings", payload) { settings = it.optJSONObject("settings"); render(); toast("Settings saved") }
+            panel.addView(pair)
+        }
+        row(panel,button("Save") {
+            val payload=JSONObject()
+            for((key,field) in fields){
+                val value=field.text.toString().toIntOrNull()
+                if(value==null||value<0){toast("Invalid value");return@button}
+                payload.put(key,value)
             }
-        }, button("Reset defaults") {
-            confirm("Reset server streaming settings?", "This affects all new streams.") {
-                action("/stream_settings", BoltApi.json("reset" to true)) { settings = it.optJSONObject("settings"); render() }
+            confirm("Save server streaming settings?","These values apply to new streams for all users."){
+                action("/stream_settings",payload){settings=it.optJSONObject("settings");render();toast("Settings saved")}
             }
-        })
+        },button("Reset") {
+            confirm("Reset streaming settings?","This affects all new streams."){
+                action("/stream_settings",BoltApi.json("reset" to true)){settings=it.optJSONObject("settings");render()}
+            }
+        }.apply{setTextColor(white);background=selectable(bg,true)})
+        content.addView(panel)
+        content.addView(label(BoltApi.base,12,muted))
     }
 
     @Deprecated("Deprecated by Android API")
     override fun onBackPressed() {
-        if (section != "Library") { navigate("Library"); return }
-        if (folders.isNotEmpty()) { folders.removeAt(folders.lastIndex); filter = ""; render(); return }
+        if (section != "Dashboard") { navigate("Dashboard"); return }
+        if (expandedFolders.isNotEmpty()) { expandedFolders.remove(expandedFolders.last()); refreshLibraryUi(); return }
         super.onBackPressed()
     }
     override fun onStart() { super.onStart(); started = true }

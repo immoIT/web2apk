@@ -6,6 +6,11 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import androidx.media3.ui.DefaultTimeBar
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -54,36 +59,72 @@ class NativePlayerActivity : AppCompatActivity() {
         id = intent.getStringExtra("id").orEmpty()
         title = intent.getStringExtra("title") ?: "Video"
         if (id.isBlank()) { finish(); return }
-        resumeMs = prefs.getLong(id, 0L)
+        resumeMs = if (getSharedPreferences("bolt_ui",MODE_PRIVATE).getBoolean("start_beginning",false)) 0L else prefs.getLong(id,0L)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(android.graphics.Color.BLACK)
+        fun dp(n:Int)=(n*resources.displayMetrics.density+.5f).toInt()
+        fun glass():GradientDrawable=GradientDrawable().apply {
+            setColor(Color.argb(180,0,0,0));cornerRadius=dp(12).toFloat();setStroke(dp(1),Color.argb(95,255,255,255))
         }
-        status = TextView(this).apply { text = title; textSize = 16f; setTextColor(-1); setPadding(16, 12, 16, 8) }
-        root.addView(status)
-        playerView = PlayerView(this).apply {
-            useController = true
+        val root=FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        playerView=PlayerView(this).apply {
+            useController=true
+            setControllerShowTimeoutMs(3000)
+            setControllerAutoShow(true)
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-            setShowNextButton(false)
-            setShowPreviousButton(false)
-            isFocusable = true
+            setShowNextButton(false); setShowPreviousButton(false)
+            isFocusable=true
         }
-        root.addView(playerView, LinearLayout.LayoutParams(-1, 0, 1f))
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        fun action(label: String, f: () -> Unit): Button = Button(this).apply {
-            text = label; isAllCaps = false; isFocusable = true
-            setOnClickListener { f() }
-            actions.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(playerView,FrameLayout.LayoutParams(-1,-1))
+        playerView.findViewById<DefaultTimeBar>(androidx.media3.ui.R.id.exo_progress)?.apply {
+            setPlayedColor(Color.rgb(13,110,253))
+            setBufferedColor(Color.argb(140,255,255,255))
+            setScrubberColor(Color.WHITE)
+            setUnplayedColor(Color.argb(85,255,255,255))
         }
-        action("Back") { finish() }
-        audioBtn = action("Audio") { chooseAudio() }
-        subBtn = action("Subtitles") { chooseSubtitles() }
-        action("Retry") { savePosition(); prepare(resumeMs, true) }
-        root.addView(actions)
+        val head=LinearLayout(this).apply {
+            orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(12),dp(8),dp(10),dp(8));background=glass()
+        }
+        status=TextView(this).apply {
+            text=title;textSize=15f;setTextColor(Color.WHITE);maxLines=2
+            ellipsize=TextUtils.TruncateAt.END;setPadding(dp(4),0,dp(6),0)
+        }
+        head.addView(status,LinearLayout.LayoutParams(0,-2,1f))
+        val close=Button(this).apply {
+            text="×";contentDescription="Close player";setTextColor(Color.WHITE);textSize=20f
+            background=glass();backgroundTintList=null;minHeight=dp(38);minWidth=dp(40);minimumWidth=dp(40);minimumHeight=dp(38)
+            setOnClickListener { finish() }
+        }
+        head.addView(close,LinearLayout.LayoutParams(dp(42),dp(40)))
+        root.addView(head,FrameLayout.LayoutParams(-1,-2,Gravity.TOP).apply { setMargins(dp(10),dp(8),dp(10),0) })
+        val actions=LinearLayout(this).apply {
+            orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER
+            background=glass();setPadding(dp(5),dp(2),dp(5),dp(2))
+        }
+        fun action(label:String,f:()->Unit):Button=Button(this).apply {
+            text=label;isAllCaps=false;isFocusable=true;setTextColor(Color.WHITE)
+            background=glass();backgroundTintList=null;minHeight=dp(34);minimumHeight=dp(34);minWidth=0;minimumWidth=0
+            textSize=12f;setPadding(dp(6),0,dp(6),0)
+            setOnClickListener{f()}
+            actions.addView(this,LinearLayout.LayoutParams(0,dp(40),1f).apply {setMargins(dp(3),dp(2),dp(3),dp(2))})
+        }
+        audioBtn=action("Audio"){chooseAudio()}
+        subBtn=action("Subtitles"){chooseSubtitles()}
+        action("Fit / Fill") {
+            playerView.resizeMode=if(playerView.resizeMode==androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM else androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        action("Retry"){savePosition();prepare(resumeMs,true)}
+        root.addView(actions,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM).apply {
+            setMargins(dp(10),0,dp(10),dp(78))
+        })
+        playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
+            head.visibility=visibility; actions.visibility=visibility
+        })
         setContentView(root)
         playerView.requestFocus()
+        playerView.showController()
         fetchOptions()
     }
 
@@ -143,8 +184,8 @@ class NativePlayerActivity : AppCompatActivity() {
         p.setMediaSource(source, position.coerceAtLeast(0L))
         p.prepare()
         p.playWhenReady = shouldPlay
-        audioBtn.text = if (audio == null) "Original audio" else "External audio"
-        subBtn.text = if (subtitle == null) "Subtitles off" else "Subtitles on"
+        audioBtn.text = if (audio == null) "Audio · D" else "Audio · EXT"
+        subBtn.text = if (subtitle == null) "SUBS · Off" else "SUBS · On"
     }
 
     private fun fetchOptions() {
