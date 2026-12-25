@@ -221,7 +221,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val p=player ?: return
         val values=floatArrayOf(.25f,.5f,.75f,1f,1.25f,1.5f,1.75f,2f)
         AlertDialog.Builder(this).setTitle("Playback speed").setSingleChoiceItems(values.map { "${it}×" }.toTypedArray(),
-            values.indexOf(p.playbackParameters.speed)){dialog,which->
+            values.indexOfFirst { it == p.playbackParameters.speed }){dialog,which->
             p.setPlaybackSpeed(values[which]);dialog.dismiss()
         }.setNegativeButton("Cancel",null).show()
     }
