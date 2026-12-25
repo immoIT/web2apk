@@ -596,7 +596,7 @@ class MainActivity : AppCompatActivity() {
         val panel=card()
         sectionHeader(panel,"G","Google Drive Link Generator",success)
         val link=input("Paste Drive Share URL",type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        val result=label("",13,muted).apply { visibility=View.GONE;isTextSelectable=true }
+        val result=label("",13,muted).apply { visibility=View.GONE;setTextIsSelectable(true) }
         val copyBtn=button("Copy") { if(result.text.isNotBlank()) copy(result.text.toString()) }.apply {
             visibility=View.GONE;setTextColor(accent);background=selectable(bg,true)
         }
