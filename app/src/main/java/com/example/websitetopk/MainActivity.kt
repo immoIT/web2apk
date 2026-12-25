@@ -21,7 +21,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -86,7 +85,15 @@ class MainActivity : AppCompatActivity() {
     private var taskContainer: LinearLayout? = null
     private var libraryContainer: LinearLayout? = null
     private var sidebarContainer: LinearLayout? = null
-    private var menuDialog: AlertDialog? = null
+    private lateinit var appHost: FrameLayout
+    private lateinit var baseScreen: View
+    private var activePanel: View? = null
+    private var onPanelClosed: (() -> Unit)? = null
+    private var newerVersion: String? = null
+    private var updateUrl: String? = null
+    private var updateStatus = "Check for new versions"
+    private var checkingUpdate = false
+    private val installedVersion get() = packageManager.getPackageInfo(packageName,0).versionName ?: "1.4.0"
     private val wide get() = isTv || resources.configuration.screenWidthDp >= 768
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
@@ -170,7 +177,10 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
         body.addView(scroll, LinearLayout.LayoutParams(0, -1, 1f))
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(root)
+        baseScreen=root
+        appHost=FrameLayout(this)
+        appHost.addView(root,FrameLayout.LayoutParams(-1,-1))
+        setContentView(appHost)
         window.statusBarColor = bg; window.navigationBarColor = bg
         if (!darkMode) window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or (if (android.os.Build.VERSION.SDK_INT >= 26)
@@ -178,6 +188,7 @@ class MainActivity : AppCompatActivity() {
         render()
         connectSocket()
         refreshLibrary()
+        checkAppUpdate(false)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -206,7 +217,7 @@ class MainActivity : AppCompatActivity() {
                 "YouTube" -> "▶"; "Torrent" -> "∩"; "Library" -> "▣"; else -> "≡"
             }
             val b = button(glyph + "  " + entry.second) {
-                menuDialog?.dismiss(); navigate(name)
+                dismissPanel(); navigate(name)
             }.apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 textSize = 15f
@@ -222,7 +233,7 @@ class MainActivity : AppCompatActivity() {
         val lastTitle=themePrefs.getString("last_title",null)
         if(lastId!=null && lastTitle!=null) {
             val last=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(8));background=round(surface,lineColor,8);isFocusable=true;isClickable=true
-                setOnClickListener { menuDialog?.dismiss();startActivity(Intent(this@MainActivity,NativePlayerActivity::class.java).putExtra("id",lastId).putExtra("title",lastTitle)) }
+                setOnClickListener { dismissPanel();startActivity(Intent(this@MainActivity,NativePlayerActivity::class.java).putExtra("id",lastId).putExtra("title",lastTitle)) }
             }
             last.addView(label("LAST PLAYED",10,muted,true))
             last.addView(label(lastTitle,13,white).apply {maxLines=1;ellipsize=TextUtils.TruncateAt.END})
@@ -234,21 +245,68 @@ class MainActivity : AppCompatActivity() {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg); setPadding(dp(15),dp(12),dp(15),dp(16)) }
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         bar.addView(label("Menu", 22, white, true), LinearLayout.LayoutParams(0,-2,1f))
-        bar.addView(iconButton("×","Close menu") { menuDialog?.dismiss() })
+        bar.addView(iconButton("×","Close menu") { dismissPanel() })
         wrap.addView(bar)
         val sc = ScrollView(this).apply { isFillViewport = true }
         val items = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fillSidebar(items)
         sc.addView(items, FrameLayout.LayoutParams(-1,-2))
         wrap.addView(sc, LinearLayout.LayoutParams(-1,0,1f))
-        val dialog = AlertDialog.Builder(this).setView(wrap).create()
-        menuDialog = dialog
-        dialog.setOnDismissListener { menuDialog = null }
-        dialog.show()
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dialog.window?.setLayout(-1,-1)
+        presentPanel(wrap)
     }
 
+    private fun presentPanel(panel: View, closed: (() -> Unit)? = null) {
+        dismissPanel()
+        val focusBefore=currentFocus
+        val shell=FrameLayout(this).apply {
+            setBackgroundColor(bg)
+            ViewCompat.setOnApplyWindowInsetsListener(this) { v, insets ->
+                val bars=insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                v.setPadding(bars.left,bars.top,bars.right,bars.bottom)
+                insets
+            }
+        }
+        shell.addView(panel,FrameLayout.LayoutParams(-1,-1))
+        baseScreen.visibility=View.GONE
+        appHost.addView(shell,FrameLayout.LayoutParams(-1,-1))
+        activePanel=shell
+        onPanelClosed={ closed?.invoke();focusBefore?.requestFocus() }
+        ViewCompat.requestApplyInsets(shell)
+        shell.post { shell.findViewWithTag<View>("initial-focus")?.requestFocus() ?: shell.focusSearch(View.FOCUS_DOWN)?.requestFocus() }
+    }
+    private fun dismissPanel() {
+        val panel=activePanel ?: return
+        activePanel=null
+        appHost.removeView(panel)
+        baseScreen.visibility=View.VISIBLE
+        val callback=onPanelClosed;onPanelClosed=null;callback?.invoke()
+    }
+    private fun screen(title: String, subtitle: String = "", close: () -> Unit = {dismissPanel()}): LinearLayout {
+        val wrap=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL;setBackgroundColor(bg);setPadding(dp(16),dp(12),dp(16),dp(14))
+        }
+        val head=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+        head.addView(iconButton("‹","Back") {close()}.apply {tag="initial-focus"})
+        val names=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL}
+        names.addView(label(title,21,white,true))
+        if(subtitle.isNotBlank()) names.addView(label(subtitle,12,muted).apply {maxLines=2;ellipsize=TextUtils.TruncateAt.END})
+        head.addView(names,LinearLayout.LayoutParams(0,-2,1f))
+        wrap.addView(head)
+        wrap.addView(View(this).apply {setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)).apply {bottomMargin=dp(10)})
+        return wrap
+    }
+    private fun screenBody(wrap: LinearLayout): LinearLayout {
+        val list=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL}
+        val sc=ScrollView(this).apply {isFillViewport=true;addView(list,FrameLayout.LayoutParams(-1,-2))}
+        wrap.addView(sc,LinearLayout.LayoutParams(-1,0,1f))
+        return list
+    }
+    private fun screenActions(wrap: LinearLayout, negative: String, positive: String, onPositive: () -> Unit) {
+        val footer=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(0,dp(8),0,0)}
+        footer.addView(button(negative){dismissPanel()}.apply {setTextColor(white);background=selectable(surface,true)},LinearLayout.LayoutParams(0,dp(48),1f).apply {rightMargin=dp(6)})
+        footer.addView(button(positive,onPositive),LinearLayout.LayoutParams(0,dp(48),1f).apply {leftMargin=dp(6)})
+        wrap.addView(footer)
+    }
     private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
     private fun round(color: Int, stroke: Int? = null, radius: Int = 9): GradientDrawable = GradientDrawable().apply {
         setColor(color); cornerRadius = dp(radius).toFloat()
@@ -458,6 +516,13 @@ class MainActivity : AppCompatActivity() {
         renderTransferForm(false,left)
         renderDriveForm(right)
         content.addView(tools)
+        newerVersion?.let { version ->
+            val update=card()
+            sectionHeader(update,"↑","Update available")
+            update.addView(label("Bolt Server "+version,15,white,true))
+            update.addView(button("Update"){openAppUpdate()}.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(44))})
+            content.addView(update)
+        }
         taskContainer = card(); content.addView(taskContainer!!); refreshTaskUi()
         libraryContainer = card(); content.addView(libraryContainer!!); refreshLibraryUi()
         if (!wide) content.addView(label("Bolt Downloader Mobile",12,muted).apply { gravity=Gravity.CENTER; setPadding(0,dp(23),0,dp(12)) })
@@ -499,10 +564,12 @@ class MainActivity : AppCompatActivity() {
     private fun unlockFolders() {
         val a=(2..9).random(); val b=(1..9).random()
         val field=input("Answer",type=InputType.TYPE_CLASS_NUMBER)
-        AlertDialog.Builder(this).setTitle("Security Check").setMessage("Solve this to reveal hidden folders: "+a+" + "+b+" = ?")
-            .setView(field).setPositiveButton("Unlock") { _,_ ->
-                if(field.text.toString().toIntOrNull()==a+b){includeLocked=true;libraryPage=0;refreshLibrary()} else toast("Incorrect answer")
-            }.setNegativeButton("Cancel",null).show()
+        val wrap=screen("Security Check","Solve this to reveal hidden folders")
+        val body=screenBody(wrap);body.addView(label(a.toString()+" + "+b+" = ?",22,white,true));body.addView(field)
+        screenActions(wrap,"Cancel","Unlock"){
+            if(field.text.toString().toIntOrNull()==a+b){dismissPanel();includeLocked=true;libraryPage=0;refreshLibrary()}else toast("Incorrect answer")
+        }
+        presentPanel(wrap)
     }
     private fun renderNode(parent: LinearLayout,n: DriveNode,depth: Int) {
         val card=LinearLayout(this).apply {
@@ -531,10 +598,11 @@ class MainActivity : AppCompatActivity() {
     }
     private fun search() {
         val field = input("Search this folder", filter)
-        AlertDialog.Builder(this).setTitle("Search library").setView(field)
-            .setPositiveButton("Search") { _, _ -> filter = field.text.toString().trim(); libraryPage=0; refreshLibraryUi() }
-            .setNeutralButton("Clear") { _, _ -> filter = ""; libraryPage=0; refreshLibraryUi() }
-            .setNegativeButton("Cancel", null).show()
+        val wrap=screen("Search library","Find files and folders")
+        val body=screenBody(wrap);body.addView(field)
+        body.addView(button("Clear search"){dismissPanel();filter="";libraryPage=0;refreshLibraryUi()})
+        screenActions(wrap,"Cancel","Search"){dismissPanel();filter=field.text.toString().trim();libraryPage=0;refreshLibraryUi()}
+        presentPanel(wrap)
     }
     private fun openNode(n: DriveNode) {
         if (n.folder) {
@@ -547,8 +615,10 @@ class MainActivity : AppCompatActivity() {
     }
     private fun saveFile(n: DriveNode) {
         if (n.folder) return
-        AlertDialog.Builder(this).setTitle("Download to device?").setMessage(n.name)
-            .setPositiveButton("Download") { _, _ ->
+        val wrap=screen("Download to device",n.name)
+        val body=screenBody(wrap);body.addView(label("Save a local copy in Downloads.",16,muted))
+        screenActions(wrap,"Cancel","Download"){
+            dismissPanel()
                 runCatching {
                     val fileName = n.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
                     val req = DownloadManager.Request(Uri.parse(BoltApi.download(n.id)))
@@ -557,7 +627,8 @@ class MainActivity : AppCompatActivity() {
                     (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
                     toast("Device download queued")
                 }.onFailure { toast("Unable to save file: " + (it.message ?: "")) }
-            }.setNegativeButton("Cancel", null).show()
+        }
+        presentPanel(wrap)
     }
     private fun fileOptions(n: DriveNode) {
         val choices = mutableListOf<Pair<String, () -> Unit>>()
@@ -591,8 +662,7 @@ class MainActivity : AppCompatActivity() {
         labels.addView(label(if(n.folder) "FOLDER ACTIONS" else "FILE ACTIONS",11,accent,true))
         labels.addView(label(n.name,18,white,true).apply { maxLines=2;ellipsize=TextUtils.TruncateAt.END })
         top.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
-        val dialog=AlertDialog.Builder(this).setView(wrap).create()
-        top.addView(iconButton("×","Close actions") { dialog.dismiss() })
+        top.addView(iconButton("×","Close actions") { dismissPanel() })
         wrap.addView(top)
         wrap.addView(View(this).apply {setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)).apply {bottomMargin=dp(9)})
         val list=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL}
@@ -604,7 +674,7 @@ class MainActivity : AppCompatActivity() {
                 orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
                 setPadding(dp(10),dp(8),dp(10),dp(8));background=selectable(surface,true)
                 isFocusable=true;isClickable=true;contentDescription=name
-                setOnClickListener {dialog.dismiss();run()}
+                setOnClickListener {dismissPanel();run()}
             }
             item.addView(label(symbols[name] ?: "›",18,tone,true).apply {
                 gravity=Gravity.CENTER;background=round(androidx.core.graphics.ColorUtils.blendARGB(surface,tone,.14f),null,12)
@@ -617,17 +687,14 @@ class MainActivity : AppCompatActivity() {
             list.addView(item,LinearLayout.LayoutParams(-1,-2).apply {bottomMargin=dp(7)})
         }
         val sc=ScrollView(this).apply {addView(list,FrameLayout.LayoutParams(-1,-2))}
-        wrap.addView(sc,LinearLayout.LayoutParams(-1,minOf(dp(choices.size*76), (resources.displayMetrics.heightPixels*.60f).toInt())))
-        dialog.show()
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels-dp(24),dp(if(wide) 540 else 440)),-2)
+        wrap.addView(sc,LinearLayout.LayoutParams(-1,0,1f))
+        presentPanel(wrap)
     }
     private fun chooseTheme() {
         val wrap=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(dp(15),dp(12),dp(15),dp(12));background=round(bg,lineColor,18)}
-        val dialog=AlertDialog.Builder(this).setView(wrap).create()
         val heading=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
         heading.addView(label("Choose a theme",20,white,true),LinearLayout.LayoutParams(0,-2,1f))
-        heading.addView(iconButton("×","Close themes") {dialog.dismiss()})
+        heading.addView(iconButton("×","Close themes") {dismissPanel()})
         wrap.addView(heading)
         val list=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL}
         for(theme in themes) {
@@ -637,7 +704,7 @@ class MainActivity : AppCompatActivity() {
                 background=selectable(surface,true);isFocusable=true;isClickable=true;contentDescription=theme.name+if(picked) ", selected" else ""
                 setOnClickListener {
                     themePrefs.edit().putString("theme_name",theme.name).putBoolean("dark",theme.prefersDark).apply()
-                    dialog.dismiss();recreate()
+                    dismissPanel();recreate()
                 }
             }
             val sample=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;background=round(color(theme.light),lineColor,6);setPadding(dp(3),dp(3),dp(3),dp(3))}
@@ -649,22 +716,24 @@ class MainActivity : AppCompatActivity() {
             list.addView(item,LinearLayout.LayoutParams(-1,-2).apply {bottomMargin=dp(6)})
         }
         val sc=ScrollView(this).apply {addView(list,FrameLayout.LayoutParams(-1,-2))}
-        wrap.addView(sc,LinearLayout.LayoutParams(-1,(resources.displayMetrics.heightPixels*.65f).toInt()))
-        dialog.show()
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels-dp(24),dp(500)),-2)
+        wrap.addView(sc,LinearLayout.LayoutParams(-1,0,1f))
+        presentPanel(wrap)
     }
     private fun uploadSubtitle(n: DriveNode) {
         val field = input("https://…", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        AlertDialog.Builder(this).setTitle("Subtitle URL").setView(field).setPositiveButton("Upload") { _, _ ->
-            val url = field.text.toString().trim()
-            if (!webUrl(url)) toast("Enter a valid HTTPS or HTTP URL")
-            else action("/upload_sub_url", BoltApi.json("video_file_id" to n.id, "url" to url)) { toast("Subtitle uploaded") }
-        }.setNegativeButton("Cancel", null).show()
+        val wrap=screen("Upload subtitle",n.name);val body=screenBody(wrap);body.addView(field)
+        screenActions(wrap,"Cancel","Upload"){
+            val url=field.text.toString().trim()
+            if(!webUrl(url))toast("Enter a valid HTTPS or HTTP URL")
+            else{dismissPanel();action("/upload_sub_url",BoltApi.json("video_file_id" to n.id,"url" to url)){toast("Subtitle uploaded")}}
+        }
+        presentPanel(wrap)
     }
     private fun confirm(title: String, desc: String, onYes: () -> Unit) {
-        AlertDialog.Builder(this).setTitle(title).setMessage(desc).setPositiveButton("Confirm") { _, _ -> onYes() }
-            .setNegativeButton("Cancel", null).show()
+        val wrap=screen(title,"Confirm this action");val body=screenBody(wrap)
+        val prompt=card();prompt.addView(label(desc,16,white,true));body.addView(prompt)
+        screenActions(wrap,"Cancel","Confirm"){dismissPanel();onYes()}
+        presentPanel(wrap)
     }
     private fun action(endpoint: String, payload: JSONObject, success: (JSONObject) -> Unit) =
         work({ BoltApi.obj(endpoint, payload) }, success)
@@ -750,12 +819,13 @@ class MainActivity : AppCompatActivity() {
         val id=data.optString("download_id")
         if(id.isBlank()) return
         if (!data.has("paused") && tasks[id]?.optBoolean("paused") == true && data.optString("speed") == "Paused") data.put("paused", true)
+        if(tasks[id]?.optString("phase")!=data.optString("phase"))asked.remove(id)
         tasks[id]=data
         val parts=taskViews[id]
         val phase=data.optString("phase","working")
         if(parts!=null && parts.phase==phase) updateTaskParts(parts,data)
         else refreshTaskUi()
-        if((section=="Tasks" || section=="Dashboard") && started && phase.startsWith("select_") && id !in asked && pendingDialog==null) showSelection(data)
+        if(section in listOf("Tasks","Dashboard","Torrent","Direct") && started && phase.startsWith("select_") && id !in asked && pendingDialog==null && activePanel==null) showSelection(data)
     }
     private fun updateTaskParts(parts:TaskViews,data:JSONObject) {
         parts.title.text=data.optString("filename","Task")
@@ -806,49 +876,143 @@ class MainActivity : AppCompatActivity() {
         scroll.post { scroll.scrollTo(0,oldScroll);if(oldFocus!=null) target.findViewWithTag<View>(oldFocus)?.requestFocus() }
     }
     private fun showSelection(data: JSONObject) {
-        val id = data.optString("download_id")
-        if (pendingDialog != null) return
-        pendingDialog = id; asked.add(id)
-        val phase = data.optString("phase")
-        if (phase == "select_direct") {
-            val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(12), 0) }
-            val name = input("Filename", data.optString("filename"))
-            val extract = CheckBox(this).apply { text = "Extract ZIP"; isChecked = data.optBoolean("default_extract_zip") }
-            c.addView(name); c.addView(extract)
-            val d = AlertDialog.Builder(this).setTitle("Confirm direct download").setView(c)
-                .setPositiveButton("Download") { _, _ ->
-                    if (!emit("confirm_direct_download", BoltApi.json("download_id" to id, "custom_filename" to name.text.toString(), "extract_zip" to extract.isChecked))) asked.remove(id)
-                }.setNegativeButton("Later") { _, _ -> asked.remove(id) }.create()
-            d.setOnDismissListener { pendingDialog = null }; d.show(); return
+        val id=data.optString("download_id")
+        if(pendingDialog!=null || activePanel!=null) return
+        pendingDialog=id;asked.add(id)
+        var submitted=false
+        val close={pendingDialog=null;Unit}
+        val phase=data.optString("phase")
+        if(phase=="select_direct") {
+            val wrap=screen("Confirm download",data.optString("filename"))
+            val body=screenBody(wrap)
+            val c=card()
+            c.addView(label("DOWNLOAD DETAILS",12,accent,true))
+            val name=input("Filename",data.optString("filename"))
+            val extract=CheckBox(this).apply {text="Extract ZIP";setTextColor(white);isChecked=data.optBoolean("default_extract_zip");buttonTintList=android.content.res.ColorStateList.valueOf(accent)}
+            c.addView(name);c.addView(extract);body.addView(c)
+            screenActions(wrap,"Later","Download") {
+                submitted=emit("confirm_direct_download",BoltApi.json("download_id" to id,"custom_filename" to name.text.toString(),"extract_zip" to extract.isChecked))
+                if(submitted)dismissPanel()
+            }
+            presentPanel(wrap,close);return
         }
-        val (key, event) = when (phase) {
-            "select_torrent" -> "torrent_files" to "confirm_torrent_download"
-            "select_audio" -> "audio_tracks" to "confirm_audio_extraction"
-            "select_subs" -> "subtitles" to "confirm_sub_extraction"
-            else -> { pendingDialog = null; return }
+        val (key,event,title)=when(phase) {
+            "select_torrent" -> Triple("torrent_files","confirm_torrent_download","Torrent files")
+            "select_audio" -> Triple("audio_tracks","confirm_audio_extraction","Audio tracks")
+            "select_subs" -> Triple("subtitles","confirm_sub_extraction","Subtitle tracks")
+            else->{pendingDialog=null;asked.remove(id);return}
         }
-        val items = (data.optJSONArray(key) ?: JSONArray()).objects()
-        if (items.isEmpty()) { pendingDialog = null; toast("No selectable items returned"); return }
-        val labels = items.map { it.optString("filename", it.optString("name", it.optString("path", it.optString("lang", "Track ${it.optInt("index")}")))) }
-        val checked = BooleanArray(items.size) { true }
-        val d = AlertDialog.Builder(this).setTitle("Choose items")
-            .setMultiChoiceItems(labels.toTypedArray(), checked) { _, i, value -> checked[i] = value }
-            .setPositiveButton("Confirm") { _, _ ->
-                val ids = JSONArray()
-                items.forEachIndexed { i, v -> if (checked[i]) ids.put(v.optInt("index", i)) }
-                if (ids.length() == 0) { toast("Nothing selected"); asked.remove(id) }
-                else if (!emit(event, BoltApi.json("download_id" to id, "selected_indices" to ids))) asked.remove(id)
-            }.setNegativeButton("Later") { _, _ -> asked.remove(id) }.create()
-        d.setOnDismissListener { pendingDialog = null }; d.show()
+        val items=(data.optJSONArray(key)?:JSONArray()).objects()
+        if(items.isEmpty()){pendingDialog=null;asked.remove(id);toast("No selectable items returned");return}
+        val labels=items.map {it.optString("filename",it.optString("name",it.optString("path",it.optString("lang","Track "+it.optInt("index")))))}
+        val checked=BooleanArray(items.size){true}
+        val wrap=screen(title,data.optString("filename"))
+        val summary=label("",14,accent,true)
+        val bar=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+        bar.addView(summary,LinearLayout.LayoutParams(0,-2,1f))
+        val checks=mutableListOf<CheckBox>()
+        fun refreshSummary(){summary.text="${checked.count{it}} / ${items.size} selected"}
+        bar.addView(button("All"){checks.forEach {it.isChecked=true}}.apply {setTextColor(accent);background=selectable(surface,true)})
+        bar.addView(button("None"){checks.forEach {it.isChecked=false}}.apply {setTextColor(accent);background=selectable(surface,true)})
+        wrap.addView(bar);refreshSummary()
+        val list=screenBody(wrap)
+        items.forEachIndexed {i,v->
+            val item=LinearLayout(this).apply {
+                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+                background=selectable(surface,true);setPadding(dp(10),dp(10),dp(8),dp(10))
+                isFocusable=true;isClickable=true;contentDescription=labels[i]
+            }
+            val glyph=if(phase=="select_audio") "♫" else if(phase=="select_subs") "CC" else "▤"
+            item.addView(label(glyph,18,accent,true).apply {
+                gravity=Gravity.CENTER;background=round(androidx.core.graphics.ColorUtils.blendARGB(surface,accent,.14f),null,10)
+            },LinearLayout.LayoutParams(dp(44),dp(44)))
+            val names=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(9),0,dp(5),0)}
+            names.addView(label(labels[i],15,white,true).apply {setTextIsSelectable(false)})
+            val bytes=v.optLong("size",v.optLong("length",v.optLong("size_bytes",0L)))
+            val detail=if(bytes>0) displayBytes(bytes) else v.optString("codec",v.optString("language","Item "+(i+1)))
+            names.addView(label(detail,12,muted))
+            item.addView(names,LinearLayout.LayoutParams(0,-2,1f))
+            val box=CheckBox(this).apply {
+                isChecked=true;buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+                setOnCheckedChangeListener {_,value->checked[i]=value;refreshSummary()}
+            }
+            checks.add(box);item.addView(box)
+            item.setOnClickListener{box.isChecked=!box.isChecked}
+            list.addView(item,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
+        }
+        screenActions(wrap,"Later",if(phase=="select_torrent")"Download selected" else "Extract selected") {
+            val ids=JSONArray()
+            items.forEachIndexed {i,v->if(checked[i])ids.put(v.optInt("index",i))}
+            if(ids.length()==0){toast("Choose at least one item");return@screenActions}
+            submitted=emit(event,BoltApi.json("download_id" to id,"selected_indices" to ids))
+            if(submitted)dismissPanel()
+        }
+        presentPanel(wrap,close)
     }
 
     private var settings: JSONObject? = null
     private fun fetchSettings() {
         work({ BoltApi.obj("/stream_settings").optJSONObject("settings") ?: JSONObject() }, { settings = it; if (section == "Settings") render() })
     }
+    private fun versionParts(value:String)=value.removePrefix("bolt-native-v").split(".").map{it.toIntOrNull()?:0}
+    private fun newer(a:String,b:String):Boolean {
+        val x=versionParts(a);val y=versionParts(b)
+        for(i in 0 until maxOf(x.size,y.size)){
+            val d=x.getOrElse(i){0}.compareTo(y.getOrElse(i){0})
+            if(d!=0)return d>0
+        }
+        return false
+    }
+    private fun checkAppUpdate(manual:Boolean) {
+        if(checkingUpdate)return
+        checkingUpdate=true;updateStatus="Checking for updates…"
+        if(manual && section=="Settings")render()
+        work({
+            val endpoint=java.net.URL("https://api.github.com/repos/immoIT/web2apk/releases?per_page=30")
+            val conn=endpoint.openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout=10000;conn.readTimeout=10000
+            conn.setRequestProperty("Accept","application/vnd.github+json")
+            conn.setRequestProperty("User-Agent","BoltServerAndroid/"+installedVersion)
+            try {
+                if(conn.responseCode!=200)error("Update service HTTP "+conn.responseCode)
+                val releases=JSONArray(conn.inputStream.bufferedReader().use{it.readText()}).objects()
+                var best:Pair<String,String>?=null
+                releases.filter{!it.optBoolean("draft")}.forEach{release->
+                    val tag=release.optString("tag_name")
+                    if(tag.matches(Regex("bolt-native-v[0-9]+[.][0-9]+[.][0-9]+"))) {
+                        val version=tag.removePrefix("bolt-native-v")
+                        val asset=(release.optJSONArray("assets")?:JSONArray()).objects().firstOrNull{it.optString("name")=="Bolt-Server-native-tv-release.apk"}
+                        val url=asset?.optString("browser_download_url").orEmpty()
+                        if(url.startsWith("https://github.com/immoIT/web2apk/releases/download/"+tag+"/") && newer(version,installedVersion) && (best==null||newer(version,best!!.first)))best=version to url
+                    }
+                }
+                best
+            }finally{conn.disconnect()}
+        },{result->
+            checkingUpdate=false;newerVersion=result?.first;updateUrl=result?.second
+            updateStatus=if(result==null)"You are up to date" else "Version "+result.first+" available"
+            if(section=="Settings" || (section=="Dashboard"&&result!=null&&currentFocus !is EditText))render()
+            if(manual&&result==null)toast("You are up to date")
+        },{err->
+            checkingUpdate=false;updateStatus="Unable to check. Try again."
+            if(section=="Settings")render()
+            if(manual)toast(err.message?:"Update check failed")
+        })
+    }
+    private fun openAppUpdate() {
+        val url=updateUrl ?: return
+        runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}.onFailure{copy(url);toast("Update download link copied")}
+    }
     private fun renderSettings() {
         val panel=card()
         sectionHeader(panel,"⚙","Settings")
+        panel.addView(label("App update",16,white,true))
+        panel.addView(label("Installed version "+installedVersion+"  •  "+updateStatus,12,muted))
+        val updateButton=button(if(newerVersion!=null)"Update to "+newerVersion else "Check for updates") {
+            if(newerVersion!=null)openAppUpdate() else checkAppUpdate(true)
+        }.apply {isEnabled=!checkingUpdate;layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{bottomMargin=dp(7)}}
+        panel.addView(updateButton)
+        panel.addView(View(this).apply{setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)))
         panel.addView(label("Appearance",16,white,true))
         panel.addView(button("Theme  •  "+selectedTheme.name+"    ›") { chooseTheme() }.apply {
             setTextColor(white);background=selectable(surface,true);gravity=Gravity.CENTER_VERTICAL or Gravity.START
@@ -925,6 +1089,7 @@ class MainActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated by Android API")
     override fun onBackPressed() {
+        if(activePanel!=null){dismissPanel();return}
         if (section != "Dashboard") { navigate("Dashboard"); return }
         if (expandedFolders.isNotEmpty()) { expandedFolders.remove(expandedFolders.last()); refreshLibraryUi(); return }
         super.onBackPressed()

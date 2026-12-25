@@ -12,12 +12,14 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      app_version: ${{ steps.version.outputs.app_version }}
     env:
       WEB_URL: "https://tg.bsr-builds.workers.dev"
       APP_NAME: "Bolt Server"
       PACKAGE_NAME: "com.boltserver.app"
-      VERSION_NAME: "1.3.0"
-      VERSION_CODE: "4"
+      VERSION_NAME: "1.4.0"
+      VERSION_CODE: "5"
       MIN_SDK: "24"
       TARGET_SDK: "35"
       ORIENTATION: "unspecified"
@@ -385,6 +387,10 @@ jobs:
           tar -czf diagnostics.tar.gz diagnostics
           ls -lh dist diagnostics.tar.gz || true
 
+      - name: Record app version
+        id: version
+        run: echo "app_version=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
       - name: Upload APK artifact
         if: success() && hashFiles('dist/*.apk') != ''
         uses: actions/upload-artifact@v7
@@ -416,3 +422,32 @@ jobs:
           echo 'Last errors/warnings:'
           grep -RniE '(^|[[:space:]])(ERROR|FAILURE|Exception|Caused by:|warning:)' build-logs app/build 2>/dev/null | tail -n 200 || true
           echo '================================================'
+
+  publish-native:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/build/bolt-server-native'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      APP_VERSION: ${{ needs.build.outputs.app_version }}
+    steps:
+      - name: Download verified native APK
+        uses: actions/download-artifact@v4
+        with:
+          name: bolt-server-native-apk
+          path: dist
+      - name: Publish native APK update
+        run: |
+          set -Eeuo pipefail
+          [[ "$APP_VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          TAG="bolt-native-v$APP_VERSION"
+          APK="dist/Bolt-Server-native-tv-release.apk"
+          test -s "$APK"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists; bump APP_VERSION to publish an update."
+            exit 0
+          fi
+          gh release create "$TAG" "$APK" --target "$GITHUB_SHA" --title "Bolt Server Native $APP_VERSION" --notes "Native Android phone, tablet and TV test release. Android verifies package signatures during installation. Existing test builds signed with a different key may require uninstalling before installation." --prerelease
