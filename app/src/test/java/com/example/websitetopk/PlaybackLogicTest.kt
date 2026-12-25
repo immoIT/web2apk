@@ -29,6 +29,21 @@ class PlaybackLogicTest {
         assertEquals(1.35f,PlaybackLogic.zoomFactor(135),0.0001f)
         assertEquals(2f,PlaybackLogic.zoomFactor(999),0.0001f)
     }
+    @Test fun displayModeCyclesInThreeTaps() {
+        val fit=PlaybackLogic.displayMode(false,100)
+        assertEquals(PlaybackLogic.DisplayMode.FIT,fit)
+        assertEquals(PlaybackLogic.DisplayMode.FILL,fit.next())
+        assertEquals(PlaybackLogic.DisplayMode.ZOOM,fit.next().next())
+        assertEquals(fit,fit.next().next().next())
+        assertEquals(PlaybackLogic.DisplayMode.ZOOM,PlaybackLogic.displayMode(true,135))
+    }
+    @Test fun subtitleSizingUsesShorterViewportAndUserScale() {
+        assertEquals(48.6f,PlaybackLogic.subtitleTextPixels(1080,2400,100),.001f)
+        assertEquals(48.6f,PlaybackLogic.subtitleTextPixels(2400,1080,100),.001f)
+        assertEquals(32.4f,PlaybackLogic.subtitleTextPixels(1280,720,100),.001f)
+        assertEquals(72.9f,PlaybackLogic.subtitleTextPixels(1080,2400,150),.001f)
+        assertEquals(29.16f,PlaybackLogic.subtitleTextPixels(1080,2400,0),.001f)
+    }
     @Test fun captionsResolveGapsAndBackwardSeeks() {
         val index=TimedCueIndex(listOf(
             TimedCueIndex.Interval(1_000L,2_000L,listOf("A")),

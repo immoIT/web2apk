@@ -5,6 +5,16 @@ import kotlin.math.roundToInt
 
 /** Pure playback decisions, shared by the player and JVM regression tests. */
 internal object PlaybackLogic {
+    enum class DisplayMode(val label: String) {
+        FIT("Fit"), FILL("Fill"), ZOOM("Zoom");
+        fun next(): DisplayMode = when(this) { FIT -> FILL; FILL -> ZOOM; ZOOM -> FIT }
+    }
+    fun displayMode(fill: Boolean, zoom: Int): DisplayMode =
+        if (zoom > 100) DisplayMode.ZOOM else if (fill) DisplayMode.FILL else DisplayMode.FIT
+    val SUBTITLE_SIZES = listOf(60, 75, 90, 100, 110, 125, 150)
+    // Use the shorter viewport edge rather than portrait height; avoid giant phone captions.
+    fun subtitleTextPixels(width: Int, height: Int, percent: Int): Float =
+        minOf(width, height).coerceAtLeast(1) * .045f * (percent.coerceIn(60,150) / 100f)
     const val SEEK_INCREMENT_MS = 10_000L
     const val NORMAL_VOLUME = 100
     const val MAX_VOLUME = 300

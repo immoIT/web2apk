@@ -71,6 +71,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private var volumeUpdating = false
     private var zoomPercent = 100
     private var fillScreen = false
+    private var subtitleSizePercent = 100
     private var subtitleIndex: TimedCueIndex<Cue>? = null
     private var subtitleOffsetUs = 0L
     private var subtitleGeneration = 0
@@ -114,6 +115,8 @@ class NativePlayerActivity : AppCompatActivity() {
         volumePercent = savedInstanceState?.getInt("volume_pct", PlaybackLogic.NORMAL_VOLUME) ?: PlaybackLogic.NORMAL_VOLUME
         zoomPercent = savedInstanceState?.getInt("zoom_pct", 100) ?: 100
         fillScreen = savedInstanceState?.getBoolean("fill_screen", false) ?: false
+        subtitleSizePercent = getSharedPreferences("bolt_ui", MODE_PRIVATE).getInt("subtitle_size_percent", 100)
+            .let { if (it in PlaybackLogic.SUBTITLE_SIZES) it else 100 }
         getSharedPreferences("bolt_ui",MODE_PRIVATE).edit().putString("last_id",id).putString("last_title",title).apply()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
@@ -128,7 +131,10 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         root.addView(playerView,FrameLayout.LayoutParams(-1,-1))
         playerView.addOnLayoutChangeListener { _,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom ->
-            if(right-left!=oldRight-oldLeft||bottom-top!=oldBottom-oldTop)applyZoom()
+            if(right-left!=oldRight-oldLeft||bottom-top!=oldBottom-oldTop) {
+                applyZoom()
+                applySubtitleSize()
+            }
         }
         // External subtitles are rendered independently of the media timeline.
         // A missing or malformed subtitle file can never stop the video/audio player.
@@ -138,10 +144,12 @@ class NativePlayerActivity : AppCompatActivity() {
             isFocusable = false
             isClickable = false
             setUserDefaultStyle()
-            setUserDefaultTextSize()
+            setApplyEmbeddedFontSizes(false)
             setBottomPaddingFraction(.08f)
         }
         root.addView(subtitleOverlay, FrameLayout.LayoutParams(-1,-1))
+        applySubtitleSize()
+        styleNativeControls(playerView)
         playerView.findViewById<DefaultTimeBar>(androidx.media3.ui.R.id.exo_progress)?.apply {
             setPlayedColor(Color.rgb(13,110,253))
             setBufferedColor(Color.argb(140,255,255,255))
@@ -150,11 +158,12 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         head=LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-            setPadding(dp(12),dp(8),dp(10),dp(8));background=glass()
+            setPadding(dp(12),dp(8),dp(10),dp(8))
         }
         status=TextView(this).apply {
             text=title;textSize=15f;setTextColor(Color.WHITE);maxLines=2
             ellipsize=TextUtils.TruncateAt.END;setPadding(dp(4),0,dp(6),0)
+            setShadowLayer(dp(3).toFloat(),0f,1f,Color.BLACK)
         }
         head.addView(status,LinearLayout.LayoutParams(0,-2,1f))
         val close=icon("close","Close player"){finish()}
@@ -167,14 +176,14 @@ class NativePlayerActivity : AppCompatActivity() {
         root.addView(head,FrameLayout.LayoutParams(-1,-2,Gravity.TOP).apply { setMargins(dp(10),dp(8),dp(10),0) })
         actions=LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER
-            background=glass();setPadding(dp(5),dp(2),dp(5),dp(2))
+            setPadding(dp(5),dp(2),dp(5),dp(2))
         }
         fun action(kind:String,description:String,f:()->Unit):ImageButton=icon(kind,description,f).apply {
-            actions.addView(this,LinearLayout.LayoutParams(0,dp(44),1f).apply {setMargins(dp(3),dp(2),dp(3),dp(2))})
+            actions.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)).apply {setMargins(dp(8),dp(2),dp(8),dp(2))})
         }
         volumeBtn=action("audio","Volume control"){showVolume()}
         subBtn=action("subtitles","Subtitles"){chooseSubtitles()}
-        zoomBtn=action("fit","Fit, fill and crop video"){showZoomOptions()}
+        zoomBtn=action("fit","Change video size"){cycleVideoSize()}
         applyZoom()
         refreshVolumeUi()
         action("retry","Retry playback"){savePosition();prepare(resumeMs,true)}
@@ -204,9 +213,29 @@ class NativePlayerActivity : AppCompatActivity() {
         addState(intArrayOf(android.R.attr.state_pressed),solid(Color.rgb(44,59,78),Color.rgb(83,171,255)))
         addState(intArrayOf(),glass())
     }
+    // Borderless controls with a circular touch, pointer and TV focus highlight.
+    private fun controlBackground(): StateListDrawable = StateListDrawable().apply {
+        fun circle(color: Int) = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+        }
+        addState(intArrayOf(android.R.attr.state_pressed), circle(Color.argb(175,255,255,255)))
+        addState(intArrayOf(android.R.attr.state_focused), circle(Color.argb(110,90,165,255)))
+        addState(intArrayOf(android.R.attr.state_hovered), circle(Color.argb(85,255,255,255)))
+        addState(intArrayOf(), circle(Color.TRANSPARENT))
+    }
+    private fun styleNativeControls(view: View) {
+        if (view is android.widget.ImageView && (view.isClickable || view.isFocusable)) {
+            val l=view.paddingLeft; val t=view.paddingTop; val r=view.paddingRight; val b=view.paddingBottom
+            view.background=controlBackground()
+            view.backgroundTintList=null
+            view.setPadding(l,t,r,b)
+        }
+        if(view is android.view.ViewGroup) for(i in 0 until view.childCount) styleNativeControls(view.getChildAt(i))
+    }
     private fun icon(kind:String,description:String,click:()->Unit)=ImageButton(this).apply {
         setImageDrawable(PlayerIcon(kind,Color.WHITE));contentDescription=description;isFocusable=true
-        background=focusBackground();backgroundTintList=null;setPadding(dp(10),dp(10),dp(10),dp(10))
+        background=controlBackground();backgroundTintList=null;setPadding(dp(10),dp(10),dp(10),dp(10))
         scaleType=android.widget.ImageView.ScaleType.CENTER_INSIDE
         setOnClickListener{click()}
     }
@@ -224,6 +253,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 "audio"->{path(3f,9f,7f,9f,12f,5f,12f,19f,7f,15f,3f,15f,3f,9f);canvas.drawArc(RectF(10f,7f,20f,17f),-50f,100f,false,paint);canvas.drawArc(RectF(7f,3f,24f,21f),-47f,94f,false,paint)}
                 "subtitles"->{canvas.drawRoundRect(RectF(2f,5f,22f,19f),2f,2f,paint);line(6f,11f,10f,11f);line(14f,11f,18f,11f);line(6f,15f,18f,15f)}
                 "fit"->{path(3f,9f,3f,3f,9f,3f);path(15f,3f,21f,3f,21f,9f);path(3f,15f,3f,21f,9f,21f);path(15f,21f,21f,21f,21f,15f);canvas.drawRect(7f,8f,17f,16f,paint)}
+                "fill"->{canvas.drawRect(3f,4f,21f,20f,paint);path(7f,9f,7f,7f,9f,7f);path(15f,7f,17f,7f,17f,9f);path(7f,15f,7f,17f,9f,17f);path(15f,17f,17f,17f,17f,15f)}
+                "zoom"->{canvas.drawCircle(10f,10f,6f,paint);line(14.5f,14.5f,21f,21f);line(7f,10f,13f,10f);line(10f,7f,10f,13f)}
                 "retry"->{canvas.drawArc(RectF(4f,4f,20f,20f),-55f,300f,false,paint);path(15f,3f,20f,4f,20f,9f)}
                 "settings"->{canvas.drawCircle(12f,12f,7f,paint);canvas.drawCircle(12f,12f,2.5f,paint);for(i in 0..7){val angle=i*Math.PI/4;val x=kotlin.math.cos(angle).toFloat();val y=kotlin.math.sin(angle).toFloat();line(12+8*x,12+8*y,12+10*x,12+10*y)}}
             }
@@ -283,6 +314,7 @@ class NativePlayerActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         optionPanel?.layoutParams = panelLayout()
         applyZoom()
+        applySubtitleSize()
     }
     @Deprecated("Deprecated by Android API")
     override fun onBackPressed(){if(optionPanel!=null)closeOptions() else super.onBackPressed()}
@@ -340,7 +372,7 @@ class NativePlayerActivity : AppCompatActivity() {
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         playerView.subtitleView?.visibility = View.GONE
-        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.7")
+        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.7.1")
             .setConnectTimeoutMs(15_000).setReadTimeoutMs(45_000)
         val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
         val videoItem = MediaItem.fromUri(BoltApi.stream(id))
@@ -419,10 +451,29 @@ class NativePlayerActivity : AppCompatActivity() {
     }
     private fun chooseSubtitles() {
         if (!loadedOptions) { Toast.makeText(this, "Loading subtitles…", Toast.LENGTH_SHORT).show(); return }
-        val labels = listOf("Off") + subtitles.map { it.optString("name") }
-        optionList("Subtitles","Select subtitle track",labels,if(subtitle==null)0 else subtitles.indexOf(subtitle)+1){which->
-            selectSubtitle(if(which==0)null else subtitles[which-1])
+        val labels = listOf("Off") + subtitles.map { it.optString("name") } +
+            "Text size  •  ${subtitleSizePercent}%"
+        optionList("Subtitles","Select track or adjust text size",labels,if(subtitle==null)0 else subtitles.indexOf(subtitle)+1){which->
+            if (which == labels.lastIndex) chooseSubtitleSize()
+            else selectSubtitle(if(which==0)null else subtitles[which-1])
         }
+    }
+    private fun chooseSubtitleSize() {
+        val sizes=PlaybackLogic.SUBTITLE_SIZES
+        val labels=sizes.map { if (it==100) "Auto  •  100%" else "$it%" }
+        optionList("Subtitle text size","Auto adapts to this screen",labels,sizes.indexOf(subtitleSizePercent)){which->
+            subtitleSizePercent=sizes[which]
+            getSharedPreferences("bolt_ui", MODE_PRIVATE).edit().putInt("subtitle_size_percent",subtitleSizePercent).apply()
+            applySubtitleSize()
+        }
+    }
+    private fun applySubtitleSize() {
+        if (!::subtitleOverlay.isInitialized) return
+        val metrics=resources.displayMetrics
+        val w=playerView.width.takeIf {it>0} ?: metrics.widthPixels
+        val h=playerView.height.takeIf {it>0} ?: metrics.heightPixels
+        subtitleOverlay.setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+            PlaybackLogic.subtitleTextPixels(w,h,subtitleSizePercent))
     }
     private fun refreshSubtitleUi() {
         subBtn.setImageDrawable(PlayerIcon("subtitles",if(subtitle==null)Color.WHITE else Color.rgb(83,171,255)))
@@ -602,19 +653,17 @@ class NativePlayerActivity : AppCompatActivity() {
             }
         }
         if(::zoomBtn.isInitialized){
-            zoomBtn.setImageDrawable(PlayerIcon("fit",if(fillScreen||zoomPercent>100)Color.rgb(83,171,255) else Color.WHITE))
-            zoomBtn.contentDescription=if(zoomPercent>100)"Video zoom $zoomPercent percent" else if(fillScreen)"Fill screen" else "Fit screen"
+            val mode=PlaybackLogic.displayMode(fillScreen,zoomPercent)
+            zoomBtn.setImageDrawable(PlayerIcon(mode.name.lowercase(),if(mode==PlaybackLogic.DisplayMode.FIT) Color.WHITE else Color.rgb(83,171,255)))
+            zoomBtn.contentDescription="${mode.label}. Tap to change video size"
         }
     }
-    private fun showZoomOptions() {
-        val levels=listOf(110,125,135,150,175,200)
-        val labels=listOf("Fit  •  Original ratio","Fill screen  •  Crop edges") +
-            levels.map { "Zoom $it%  •  Crop encoded black bars" }
-        val selected=if(zoomPercent>100)levels.indexOf(zoomPercent).let{if(it<0)1 else it+2} else if(fillScreen)1 else 0
-        optionList("Video size","Fill or crop top/bottom black bars. Zoom crops edges.",labels,selected){which->
-            fillScreen=which>0;zoomPercent=if(which<2)100 else levels[which-2]
-            applyZoom()
-        }
+    private fun cycleVideoSize() {
+        val next=PlaybackLogic.displayMode(fillScreen,zoomPercent).next()
+        fillScreen=next!=PlaybackLogic.DisplayMode.FIT
+        zoomPercent=if(next==PlaybackLogic.DisplayMode.ZOOM) 135 else 100
+        applyZoom()
+        Toast.makeText(this,next.label,Toast.LENGTH_SHORT).show()
     }
 
     private fun savePosition() {
