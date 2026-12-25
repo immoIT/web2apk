@@ -77,7 +77,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(if (isTv) 28 else 16), dp(10), dp(if (isTv) 28 else 16), dp(22))
         }
-        scroll.addView(content, ScrollView.LayoutParams(-1, -2))
+        scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         window.statusBarColor = bg; window.navigationBarColor = bg
