@@ -93,7 +93,7 @@ class MainActivity : AppCompatActivity() {
     private var updateUrl: String? = null
     private var updateStatus = "Check for new versions"
     private var checkingUpdate = false
-    private val installedVersion get() = packageManager.getPackageInfo(packageName,0).versionName ?: "1.4.0"
+    private val installedVersion get() = packageManager.getPackageInfo(packageName,0).versionName ?: "1.5.0"
     private val wide get() = isTv || resources.configuration.screenWidthDp >= 768
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
@@ -102,6 +102,9 @@ class MainActivity : AppCompatActivity() {
     private val executor = Executors.newFixedThreadPool(3)
     private var rootNodes = emptyList<DriveNode>()
     private var section = "Dashboard"
+    private var previousSection = "Dashboard"
+    private var previousScroll = 0
+    private lateinit var settingsToggle: Button
     private var loaded = false
     private var loading = false
     private var includeLocked = false
@@ -123,6 +126,8 @@ class MainActivity : AppCompatActivity() {
         delegate.localNightMode = if (darkMode) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
         super.onCreate(savedInstanceState)
         section = savedInstanceState?.getString("section") ?: "Dashboard"
+        previousSection = savedInstanceState?.getString("previous_section") ?: "Dashboard"
+        previousScroll = savedInstanceState?.getInt("previous_scroll") ?: 0
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -150,7 +155,8 @@ class MainActivity : AppCompatActivity() {
             themePrefs.edit().putBoolean("dark", !darkMode).apply()
             recreate()
         })
-        top.addView(iconButton("⚙", "Settings") { navigate("Settings") })
+        settingsToggle=iconButton("⚙","Settings"){toggleSettings()}
+        top.addView(settingsToggle)
         status = label("●", 17, muted, true).apply {
             contentDescription = "Connecting to server"
             setPadding(dp(7), dp(3), dp(7), dp(3))
@@ -193,6 +199,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("section", section)
+        outState.putString("previous_section",previousSection)
+        outState.putInt("previous_scroll",previousScroll)
         super.onSaveInstanceState(outState)
     }
 
@@ -395,6 +403,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    private fun toggleSettings(){
+        if(section=="Settings"){
+            val target=previousSection.takeUnless{it=="Settings"}?:"Dashboard"
+            val offset=previousScroll
+            navigate(target)
+            scroll.post{scroll.scrollTo(0,offset)}
+        }else{
+            previousSection=section;previousScroll=scroll.scrollY
+            navigate("Settings")
+        }
+    }
+    private fun syncSettingsToggle(){
+        if(!::settingsToggle.isInitialized)return
+        val open=section=="Settings"
+        settingsToggle.contentDescription=if(open)"Close settings" else "Open settings"
+        settingsToggle.setTextColor(if(open)readableOn(accent) else white)
+        settingsToggle.background=if(open)selectable(accent) else selectable(bg,true)
+        settingsToggle.isSelected=open
+    }
     private fun navigate(name: String) {
         section = name; scroll.scrollTo(0, 0); render()
         sidebarContainer?.let { fillSidebar(it) }
@@ -484,6 +511,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun render() {
         if (!::content.isInitialized) return
+        syncSettingsToggle()
         content.removeAllViews()
         taskContainer = null; libraryContainer = null; taskViews.clear()
         val title = menuEntries.firstOrNull { it.first == section }?.second ?: section
@@ -1003,39 +1031,60 @@ class MainActivity : AppCompatActivity() {
         val url=updateUrl ?: return
         runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}.onFailure{copy(url);toast("Update download link copied")}
     }
+    private fun settingHeader(parent:LinearLayout,glyph:String,title:String,description:String?=null):TextView? {
+        val bar=sectionHeader(parent,glyph,title)
+        bar.setPadding(0,dp(2),0,dp(10))
+        if(description==null)return null
+        val help=label(description,13,muted).apply{
+            visibility=View.GONE
+            background=round(surface,lineColor,8)
+            setPadding(dp(12),dp(10),dp(12),dp(10))
+            layoutParams=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8);bottomMargin=dp(4)}
+        }
+        val infoButton=iconButton("ⓘ","Show information about "+title,accent){
+            help.visibility=if(help.visibility==View.VISIBLE)View.GONE else View.VISIBLE
+        }
+        bar.addView(infoButton)
+        return help
+    }
     private fun renderSettings() {
-        val panel=card()
-        sectionHeader(panel,"⚙","Settings")
-        panel.addView(label("App update",16,white,true))
-        panel.addView(label("Installed version "+installedVersion+"  •  "+updateStatus,12,muted))
+        val updateCard=card()
+        settingHeader(updateCard,"↑","App Update")
+        updateCard.addView(label("Installed version "+installedVersion+"  •  "+updateStatus,12,muted))
         val updateButton=button(if(newerVersion!=null)"Update to "+newerVersion else "Check for updates") {
             if(newerVersion!=null)openAppUpdate() else checkAppUpdate(true)
         }.apply {isEnabled=!checkingUpdate;layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{bottomMargin=dp(7)}}
-        panel.addView(updateButton)
-        panel.addView(View(this).apply{setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)))
-        panel.addView(label("Appearance",16,white,true))
-        panel.addView(button("Theme  •  "+selectedTheme.name+"    ›") { chooseTheme() }.apply {
+        updateCard.addView(updateButton)
+        content.addView(updateCard)
+        val appearance=card()
+        settingHeader(appearance,"◉","Appearance")
+        appearance.addView(button("Theme  •  "+selectedTheme.name+"    ›") { chooseTheme() }.apply {
             setTextColor(white);background=selectable(surface,true);gravity=Gravity.CENTER_VERTICAL or Gravity.START
-            layoutParams=LinearLayout.LayoutParams(-1,dp(52)).apply {bottomMargin=dp(4)}
+            layoutParams=LinearLayout.LayoutParams(-1,dp(52)).apply {topMargin=dp(8);bottomMargin=dp(4)}
         })
-        panel.addView(label("26 native themes · Light / dark toggle",12,muted))
-        panel.addView(View(this).apply {setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)))
-        panel.addView(label("Extraction Settings",15,white,true))
+        content.addView(appearance)
+        val extraction=card()
+        val extractionHelp=settingHeader(extraction,"⇩","Extraction Settings","Convert incompatible audio formats during extraction.")
         val extract=Switch(this).apply {
             text="Convert AC3/DTS/TrueHD to M4A";setTextColor(white);isChecked=themePrefs.getBoolean("convert_audio",false)
             setOnCheckedChangeListener { _,checked -> themePrefs.edit().putBoolean("convert_audio",checked).apply() }
         }
-        panel.addView(extract)
-        panel.addView(label("Convert incompatible audio formats during extraction.",12,muted))
-        panel.addView(label("Playback Settings",15,white,true))
+        extract.minHeight=dp(52)
+        extraction.addView(extract,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(5)})
+        extractionHelp?.let{extraction.addView(it)}
+        content.addView(extraction)
+        val playback=card()
+        val playbackHelp=settingHeader(playback,"▶","Playback Settings","When disabled, videos resume from the last closed position.")
         val start=Switch(this).apply {
             text="Always Start Videos From Beginning";setTextColor(white);isChecked=themePrefs.getBoolean("start_beginning",false)
             setOnCheckedChangeListener { _,checked -> themePrefs.edit().putBoolean("start_beginning",checked).apply() }
         }
-        panel.addView(start)
-        panel.addView(label("When disabled, videos resume from the last closed position.",12,muted))
-        panel.addView(View(this).apply{setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)))
-        panel.addView(label("Streaming Settings",16,white,true))
+        start.minHeight=dp(52)
+        playback.addView(start,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(5)})
+        playbackHelp?.let{playback.addView(it)}
+        content.addView(playback)
+        val panel=card()
+        settingHeader(panel,"≋","Streaming Settings")
         val data=settings
         if(data==null){panel.addView(button("Load settings"){fetchSettings()});content.addView(panel);return}
         val keys=listOf("chunk_size_kb","max_range_mb","prefetch_queue_size","connect_timeout","read_timeout","max_retries","retry_chunks","metadata_cache_ttl","metadata_cache_max")
@@ -1084,12 +1133,12 @@ class MainActivity : AppCompatActivity() {
             }
         }.apply{setTextColor(white);background=selectable(bg,true)})
         content.addView(panel)
-        content.addView(label(BoltApi.base,12,muted))
     }
 
     @Deprecated("Deprecated by Android API")
     override fun onBackPressed() {
         if(activePanel!=null){dismissPanel();return}
+        if(section=="Settings"){toggleSettings();return}
         if (section != "Dashboard") { navigate("Dashboard"); return }
         if (expandedFolders.isNotEmpty()) { expandedFolders.remove(expandedFolders.last()); refreshLibraryUi(); return }
         super.onBackPressed()
