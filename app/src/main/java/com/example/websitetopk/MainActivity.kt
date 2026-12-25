@@ -81,7 +81,7 @@ class MainActivity : AppCompatActivity() {
     private val white get() = if (darkMode) Color.rgb(222,226,230) else Color.rgb(33,37,41)
     private val expandedFolders = mutableSetOf<String>()
     private var libraryPage = 0
-    private var sortOrder = "default"
+    private var sortOrder = "uploaded"
     private var taskContainer: LinearLayout? = null
     private var libraryContainer: LinearLayout? = null
     private var sidebarContainer: LinearLayout? = null
@@ -91,9 +91,26 @@ class MainActivity : AppCompatActivity() {
     private var onPanelClosed: (() -> Unit)? = null
     private var newerVersion: String? = null
     private var updateUrl: String? = null
+    private var updateDigest: String? = null
+    private var updateSize = 0L
+    private val updater by lazy { NativeUpdate(this) }
+    private val updateHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var updateBar: ProgressBar? = null
+    private var updateLabel: TextView? = null
+    private var updateButtonView: Button? = null
+    private var updateVerifying = false
+    private var awaitingInstallPermission = false
+    private val updatePoll = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed) {
+                pollAppUpdate()
+                updateHandler.postDelayed(this, 400L)
+            }
+        }
+    }
     private var updateStatus = "Check for new versions"
     private var checkingUpdate = false
-    private val installedVersion get() = packageManager.getPackageInfo(packageName,0).versionName ?: "1.5.0"
+    private val installedVersion get() = packageManager.getPackageInfo(packageName,0).versionName ?: "1.6.0"
     private val wide get() = isTv || resources.configuration.screenWidthDp >= 768
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
@@ -514,6 +531,7 @@ class MainActivity : AppCompatActivity() {
         syncSettingsToggle()
         content.removeAllViews()
         taskContainer = null; libraryContainer = null; taskViews.clear()
+        updateBar=null; updateLabel=null; updateButtonView=null
         val title = menuEntries.firstOrNull { it.first == section }?.second ?: section
         val crumb = label("Home / " + title, 14, muted).apply { setPadding(dp(2),dp(3),dp(2),dp(11)) }
         content.addView(crumb)
@@ -544,11 +562,11 @@ class MainActivity : AppCompatActivity() {
         renderTransferForm(false,left)
         renderDriveForm(right)
         content.addView(tools)
-        newerVersion?.let { version ->
+        (newerVersion ?: updater.pendingVersion())?.let { version ->
             val update=card()
             sectionHeader(update,"↑","Update available")
             update.addView(label("Bolt Server "+version,15,white,true))
-            update.addView(button("Update"){openAppUpdate()}.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(44))})
+            addUpdateControls(update, false)
             content.addView(update)
         }
         taskContainer = card(); content.addView(taskContainer!!); refreshTaskUi()
@@ -932,7 +950,7 @@ class MainActivity : AppCompatActivity() {
         }
         val items=(data.optJSONArray(key)?:JSONArray()).objects()
         if(items.isEmpty()){pendingDialog=null;asked.remove(id);toast("No selectable items returned");return}
-        val labels=items.map {it.optString("filename",it.optString("name",it.optString("path",it.optString("lang","Track "+it.optInt("index")))))}
+        val labels=items.map {if(phase=="select_audio") audioLanguageLabel(it) else it.optString("filename",it.optString("name",it.optString("path",it.optString("lang","Track "+it.optInt("index")))))}
         val checked=BooleanArray(items.size){true}
         val wrap=screen(title,data.optString("filename"))
         val summary=label("",14,accent,true)
@@ -1004,21 +1022,22 @@ class MainActivity : AppCompatActivity() {
             try {
                 if(conn.responseCode!=200)error("Update service HTTP "+conn.responseCode)
                 val releases=JSONArray(conn.inputStream.bufferedReader().use{it.readText()}).objects()
-                var best:Pair<String,String>?=null
+                var best:NativeUpdate.Release?=null
                 releases.filter{!it.optBoolean("draft")}.forEach{release->
                     val tag=release.optString("tag_name")
                     if(tag.matches(Regex("bolt-native-v[0-9]+[.][0-9]+[.][0-9]+"))) {
                         val version=tag.removePrefix("bolt-native-v")
                         val asset=(release.optJSONArray("assets")?:JSONArray()).objects().firstOrNull{it.optString("name")=="Bolt-Server-native-tv-release.apk"}
                         val url=asset?.optString("browser_download_url").orEmpty()
-                        if(url.startsWith("https://github.com/immoIT/web2apk/releases/download/"+tag+"/") && newer(version,installedVersion) && (best==null||newer(version,best!!.first)))best=version to url
+                        if(url.startsWith("https://github.com/immoIT/web2apk/releases/download/"+tag+"/") && newer(version,installedVersion) && (best==null||newer(version,best!!.version)))best=NativeUpdate.Release(version,url,asset?.optLong("size") ?: 0L,asset?.optString("digest").orEmpty())
                     }
                 }
                 best
             }finally{conn.disconnect()}
         },{result->
-            checkingUpdate=false;newerVersion=result?.first;updateUrl=result?.second
-            updateStatus=if(result==null)"You are up to date" else "Version "+result.first+" available"
+            checkingUpdate=false;newerVersion=result?.version;updateUrl=result?.url
+            updateSize=result?.size ?: 0L;updateDigest=result?.digest
+            updateStatus=if(result==null)"You are up to date" else "Version "+result.version+" available"
             if(section=="Settings" || (section=="Dashboard"&&result!=null&&currentFocus !is EditText))render()
             if(manual&&result==null)toast("You are up to date")
         },{err->
@@ -1027,10 +1046,90 @@ class MainActivity : AppCompatActivity() {
             if(manual)toast(err.message?:"Update check failed")
         })
     }
-    private fun openAppUpdate() {
-        val url=updateUrl ?: return
-        runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}.onFailure{copy(url);toast("Update download link copied")}
+
+    private fun addUpdateControls(card: LinearLayout, settingsCard: Boolean) {
+        updateLabel=label(if(settingsCard) "Installed version "+installedVersion+"  •  "+updateStatus else updateStatus,12,muted)
+        card.addView(updateLabel!!)
+        updateButtonView=button("Update") { openAppUpdate() }.apply {
+            layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{bottomMargin=dp(4)}
+        }
+        card.addView(updateButtonView!!)
+        updateBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+            max=100; progressTintList=android.content.res.ColorStateList.valueOf(accent)
+            indeterminateTintList=android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList=android.content.res.ColorStateList.valueOf(lineColor)
+            minimumHeight=dp(3)
+            visibility=View.GONE
+        }
+        card.addView(updateBar!!,LinearLayout.LayoutParams(-1,dp(4)).apply{topMargin=dp(2);bottomMargin=dp(6)})
+        pollAppUpdate()
     }
+    private fun pollAppUpdate() {
+        val snapshot=updater.snapshot()
+        val active=snapshot != null
+        updateBar?.apply {
+            visibility=if(active)View.VISIBLE else View.GONE
+            if(snapshot!=null) {
+                isIndeterminate=snapshot.percent<0
+                if(snapshot.percent>=0)progress=snapshot.percent
+            }
+        }
+        updateLabel?.text=when {
+            updateVerifying -> "Verifying APK…"
+            snapshot!=null -> snapshot.message
+            section=="Settings" -> "Installed version "+installedVersion+"  •  "+updateStatus
+            else -> updateStatus
+        }
+        updateButtonView?.apply {
+            text=when {
+                updateVerifying -> "Verifying…"
+                snapshot?.ready==true -> "Install update"
+                snapshot?.failed==true -> "Retry update"
+                active -> "Downloading…"
+                newerVersion!=null -> "Update to "+newerVersion
+                else -> "Check for updates"
+            }
+            isEnabled=!checkingUpdate && !updateVerifying && (!active || snapshot?.ready==true || snapshot?.failed==true)
+        }
+        if(snapshot?.ready==true && !updateVerifying && updater.takeAutoInstall()) verifyAndInstallUpdate()
+    }
+    private fun openAppUpdate() {
+        val snapshot=updater.snapshot()
+        if(snapshot?.ready==true){verifyAndInstallUpdate();return}
+        if(snapshot!=null && !snapshot.failed)return
+        val url=updateUrl
+        val version=newerVersion
+        if(url==null || version==null){checkAppUpdate(true);return}
+        runCatching { updater.start(NativeUpdate.Release(version,url,updateSize,updateDigest.orEmpty())) }
+            .onFailure { updateStatus=it.message ?: "Unable to start download";toast(updateStatus) }
+        pollAppUpdate()
+    }
+    private fun verifyAndInstallUpdate() {
+        if(updateVerifying)return
+        updateVerifying=true
+        work({updater.verifiedFile()}, {file->
+            updateVerifying=false
+            if(android.os.Build.VERSION.SDK_INT>=26 && !packageManager.canRequestPackageInstalls()) {
+                awaitingInstallPermission=true
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+packageName))) }
+                    .onFailure { awaitingInstallPermission=false;toast("Allow installation from Bolt Server in Android settings.") }
+            } else launchInstaller(file)
+            pollAppUpdate()
+        }, {err->
+            updateVerifying=false
+            updater.markFailed(err.message ?: "APK verification failed")
+            toast(err.message ?: "APK verification failed")
+            pollAppUpdate()
+        })
+    }
+    private fun launchInstaller(file:java.io.File) {
+        runCatching {
+            val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".updates",file)
+            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        }.onFailure{toast("Android installer unavailable: "+(it.message ?: ""))}
+    }
+
     private fun settingHeader(parent:LinearLayout,glyph:String,title:String,description:String?=null):TextView? {
         val bar=sectionHeader(parent,glyph,title)
         bar.setPadding(0,dp(2),0,dp(10))
@@ -1050,11 +1149,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderSettings() {
         val updateCard=card()
         settingHeader(updateCard,"↑","App Update")
-        updateCard.addView(label("Installed version "+installedVersion+"  •  "+updateStatus,12,muted))
-        val updateButton=button(if(newerVersion!=null)"Update to "+newerVersion else "Check for updates") {
-            if(newerVersion!=null)openAppUpdate() else checkAppUpdate(true)
-        }.apply {isEnabled=!checkingUpdate;layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{bottomMargin=dp(7)}}
-        updateCard.addView(updateButton)
+        addUpdateControls(updateCard, true)
         content.addView(updateCard)
         val appearance=card()
         settingHeader(appearance,"◉","Appearance")
@@ -1144,6 +1239,15 @@ class MainActivity : AppCompatActivity() {
         super.onBackPressed()
     }
     override fun onStart() { super.onStart(); started = true }
+    override fun onResume() {
+        super.onResume()
+        updateHandler.removeCallbacks(updatePoll);updateHandler.post(updatePoll)
+        if(awaitingInstallPermission) {
+            awaitingInstallPermission=false
+            if(android.os.Build.VERSION.SDK_INT<26 || packageManager.canRequestPackageInstalls())verifyAndInstallUpdate()
+        }
+    }
+    override fun onPause() { updateHandler.removeCallbacks(updatePoll);super.onPause() }
     override fun onStop() { started = false; super.onStop() }
     override fun onDestroy() {
         socket?.off(); socket?.disconnect(); executor.shutdownNow()

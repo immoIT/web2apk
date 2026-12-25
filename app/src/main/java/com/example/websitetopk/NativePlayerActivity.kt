@@ -241,14 +241,19 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun prepare(position: Long, shouldPlay: Boolean) {
         if (isFinishing) return
         val p = player ?: createPlayer().also { player = it; playerView.player = it }
-        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.4")
+        // Off must disable embedded text tracks too, not merely remove external subtitles.
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subtitle == null).build()
+        playerView.subtitleView?.visibility = if (subtitle == null) View.GONE else View.VISIBLE
+        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.6")
             .setConnectTimeoutMs(15_000).setReadTimeoutMs(45_000)
         val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
         val videoItem = MediaItem.fromUri(BoltApi.stream(id))
         val videoSrc = factory.createMediaSource(videoItem)
         val sources = mutableListOf<MediaSource>()
         val ext = audio
-        if (ext == null) sources.add(videoSrc)
+        if (ext == null) sources.add(FilteringMediaSource(videoSrc, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO)))
         else {
             sources.add(FilteringMediaSource(videoSrc, C.TRACK_TYPE_VIDEO))
             sources.add(FilteringMediaSource(factory.createMediaSource(MediaItem.fromUri(BoltApi.stream(ext.optString("id")))), C.TRACK_TYPE_AUDIO))
@@ -287,7 +292,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun showPlayerSettings() {
-        val currentAudio=audio?.optString("name") ?: "Original audio"
+        val currentAudio=audio?.let { audioLanguageLabel(it) } ?: "Original audio"
         val speed=player?.playbackParameters?.speed ?: 1f
         val options=arrayOf("Audio track  •  "+currentAudio,"Playback speed  •  "+speed+"×")
         optionList("Player settings","Playback options",options.toList()){index->
@@ -311,7 +316,7 @@ class NativePlayerActivity : AppCompatActivity() {
             val format=group.getTrackFormat(index)
             format.label ?: format.language?.takeUnless {it=="und"} ?: "Embedded audio "+(i+1)
         })
-        labels.addAll(audioTracks.map {it.optString("name")})
+        labels.addAll(audioTracks.map {audioLanguageLabel(it)})
         val chosen=if(audio!=null) 1+embedded.size+audioTracks.indexOf(audio) else {
             val trackOverride=player?.trackSelectionParameters?.overrides?.values?.firstOrNull { it.type==C.TRACK_TYPE_AUDIO }
             if(trackOverride==null) 0 else embedded.indexOfFirst { (g,i)->g.mediaTrackGroup==trackOverride.mediaTrackGroup && i in trackOverride.trackIndices }+1

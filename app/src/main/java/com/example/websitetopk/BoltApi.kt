@@ -77,3 +77,28 @@ internal fun displayBytes(size: Long): String {
     while (n >= 1024 && i < units.lastIndex) { n /= 1024; i++ }
     return String.format(java.util.Locale.US, "%.1f %s", n, units[i])
 }
+
+/** The extraction service stores audio-track-LANG[-videoId].ext; labels never expose that filename. */
+internal fun audioLanguageLabel(track: JSONObject): String {
+    val fromMeta = sequenceOf("lang", "language", "safe_lang")
+        .map { track.optString(it).trim() }
+        .firstOrNull { it.isNotBlank() && it != "null" }
+    val filename = track.optString("name", track.optString("filename"))
+    val fromName = Regex("^audio-track-([A-Za-z0-9_]+)(?:[-.]|$)", RegexOption.IGNORE_CASE)
+        .find(filename)?.groupValues?.get(1)
+    val raw = (fromMeta ?: fromName ?: "").trim().uppercase(java.util.Locale.ROOT)
+    val match = Regex("^([A-Z]+)([0-9_]*)$").matchEntire(raw)
+    val code = match?.groupValues?.get(1) ?: raw
+    val suffix = match?.groupValues?.get(2).orEmpty()
+    val aliases = mapOf("EN" to "ENG", "ENGLISH" to "ENG", "HI" to "HIN", "HINDI" to "HIN",
+        "TA" to "TAM", "TAMIL" to "TAM", "TE" to "TEL", "TELUGU" to "TEL",
+        "ML" to "MAL", "MALAYALAM" to "MAL", "KN" to "KAN", "KANNADA" to "KAN",
+        "BN" to "BEN", "BENGALI" to "BEN", "PA" to "PAN", "PUNJABI" to "PAN",
+        "MR" to "MAR", "MARATHI" to "MAR", "GU" to "GUJ", "GUJARATI" to "GUJ")
+    if (code.isBlank() || code == "UND" || code == "UNKNOWN") return "Unknown audio"
+    if (code == "TRACK" || code == "TRK") return "Track " + suffix.trim('_')
+    val normalized = aliases[code] ?: if (code.length == 2)
+        runCatching { java.util.Locale(code.lowercase(java.util.Locale.ROOT)).getISO3Language().uppercase(java.util.Locale.ROOT) }.getOrDefault(code)
+    else code
+    return normalized + if (suffix.isBlank()) "" else " " + suffix.trim('_')
+}
