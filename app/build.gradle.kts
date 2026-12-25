@@ -232,13 +232,24 @@ android {
         buildConfig = true
     }
 
+    // Only CI's trusted release step supplies the private signing material.
+    // A missing key never falls back to the debug certificate.
+    val releaseStorePath = System.getenv("BOLT_SIGNING_STORE_FILE")
+    val releaseStorePassword = System.getenv("BOLT_SIGNING_STORE_PASSWORD")
+    if (!releaseStorePath.isNullOrBlank()) {
+        require(!releaseStorePassword.isNullOrBlank()) { "Release signing password is missing" }
+        signingConfigs.create("boltRelease") {
+            storeFile = file(releaseStorePath)
+            storeType = "PKCS12"
+            storePassword = releaseStorePassword
+            keyAlias = "bolt-release"
+            keyPassword = releaseStorePassword
+        }
+    }
+
     buildTypes {
         release {
-            // A signed test-release artifact is useful for sideloading on TV.
-            // It uses the standard debug key only when no production signing
-            // configuration is supplied; replace this with your own keystore for
-            // Play Store/production distribution.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("boltRelease")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

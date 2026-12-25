@@ -2,8 +2,7 @@ name: Build Bolt Native APK
 
 on:
   push:
-    branches: ["**"]
-  pull_request:
+    branches: ["build/bolt-server-native"]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +10,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/build/bolt-server-native'
     runs-on: ubuntu-latest
     outputs:
       app_version: ${{ steps.version.outputs.app_version }}
@@ -18,8 +18,9 @@ jobs:
       WEB_URL: "https://tg.bsr-builds.workers.dev"
       APP_NAME: "Bolt Server"
       PACKAGE_NAME: "com.boltserver.app"
-      VERSION_NAME: "1.6.0"
-      VERSION_CODE: "7"
+      VERSION_NAME: "1.6.1"
+      VERSION_CODE: "8"
+      BOLT_RELEASE_CERT_SHA256: "e7c284fbfa22da02eba66f98a4fbd3488eb7e7c3589334a3ab9c43bc268331ee"
       MIN_SDK: "24"
       TARGET_SDK: "35"
       ORIENTATION: "unspecified"
@@ -54,6 +55,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
@@ -246,9 +249,21 @@ jobs:
             echo 'BuildConfig validation passed.'
           } 2>&1 | tee build-logs/06-buildconfig.log
 
-      - name: Build signed test release APK
+      - name: Build permanently signed release APK
+        env:
+          BOLT_KEYSTORE_B64: ${{ secrets.BOLT_RELEASE_KEYSTORE_B64 }}
+          BOLT_SIGNING_STORE_PASSWORD: ${{ secrets.BOLT_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           set -Eeuo pipefail
+          umask 077
+          if [[ -z "$BOLT_KEYSTORE_B64" || -z "$BOLT_SIGNING_STORE_PASSWORD" ]]; then
+            echo 'ERROR: permanent release signing secrets are missing.'
+            exit 1
+          fi
+          export BOLT_SIGNING_STORE_FILE="$(mktemp "$RUNNER_TEMP/bolt-release.XXXXXXXX.p12")"
+          trap 'rm -f "$BOLT_SIGNING_STORE_FILE"' EXIT
+          printf '%s' "$BOLT_KEYSTORE_B64" | base64 --decode > "$BOLT_SIGNING_STORE_FILE"
+          unset BOLT_KEYSTORE_B64
           {
             echo '=== Starting assembleRelease ==='
             gradle :app:assembleRelease --no-daemon --max-workers=2 --stacktrace --info --warning-mode all \
@@ -347,8 +362,15 @@ jobs:
               fi
             done
 
-            echo '=== Release APK is signed ==='
-            "$APKSIGNER" verify --print-certs "$RELEASE_APK"
+            echo '=== Verify permanent release certificate ==='
+            SIGNER_INFO="$("$APKSIGNER" verify --print-certs "$RELEASE_APK")"
+            printf '%s\n' "$SIGNER_INFO"
+            ACTUAL_CERT="$(printf '%s\n' "$SIGNER_INFO" | awk -F': ' '/certificate SHA-256 digest:/{print $NF}' | sort -u)"
+            if [[ "$ACTUAL_CERT" != "$BOLT_RELEASE_CERT_SHA256" ]]; then
+              echo 'ERROR: APK is not signed by the permanent Bolt Server key.'
+              exit 1
+            fi
+            echo 'Permanent release certificate verified.'
           } 2>&1 | tee build-logs/07-apk-verification.log
 
       - name: Prepare APK and diagnostic bundle
@@ -450,4 +472,4 @@ jobs:
             echo "Release already exists; bump APP_VERSION to publish an update."
             exit 0
           fi
-          gh release create "$TAG" "$APK" --target "$GITHUB_SHA" --title "Bolt Server Native $APP_VERSION" --notes "Native Android phone, tablet and TV test release. Android verifies package signatures during installation. Existing test builds signed with a different key may require uninstalling before installation." --prerelease
+          gh release create "$TAG" "$APK" --target "$GITHUB_SHA" --title "Bolt Server Native $APP_VERSION" --notes "Native Android phone, tablet and TV release signed with the permanent Bolt Server certificate. A one-time fresh installation is required when migrating from older test-signed APKs; later releases using the same certificate support in-place updates." --prerelease
