@@ -257,11 +257,21 @@ class MainActivity : AppCompatActivity() {
         val lastId=themePrefs.getString("last_id",null)
         val lastTitle=themePrefs.getString("last_title",null)
         if(lastId!=null && lastTitle!=null) {
-            val last=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(8));background=round(surface,lineColor,8);isFocusable=true;isClickable=true
-                setOnClickListener { dismissPanel();startActivity(Intent(this@MainActivity,NativePlayerActivity::class.java).putExtra("id",lastId).putExtra("title",lastTitle)) }
+            val playLast = {
+                dismissPanel()
+                startActivity(Intent(this@MainActivity,NativePlayerActivity::class.java).putExtra("id",lastId).putExtra("title",lastTitle))
             }
-            last.addView(label("LAST PLAYED",10,muted,true))
-            last.addView(label(lastTitle,13,white).apply {maxLines=1;ellipsize=TextUtils.TruncateAt.END})
+            val last=LinearLayout(this).apply {
+                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+                setPadding(dp(12),dp(8),dp(8),dp(8));background=selectable(surface,true)
+                isFocusable=true;isClickable=true;contentDescription="Last played $lastTitle"
+                setOnClickListener { playLast() }
+            }
+            val names=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+            names.addView(label("LAST PLAYED",10,muted,true))
+            names.addView(label(lastTitle,13,white).apply {maxLines=2;ellipsize=TextUtils.TruncateAt.END})
+            last.addView(names,LinearLayout.LayoutParams(0,-2,1f))
+            last.addView(iconButton("▶","Play last video",accent) { playLast() })
             sidebar.addView(last,LinearLayout.LayoutParams(-1,-2).apply {topMargin=dp(12)})
         }
     }
@@ -951,8 +961,9 @@ class MainActivity : AppCompatActivity() {
         val items=(data.optJSONArray(key)?:JSONArray()).objects()
         if(items.isEmpty()){pendingDialog=null;asked.remove(id);toast("No selectable items returned");return}
         val labels=items.map {if(phase=="select_audio") audioLanguageLabel(it) else it.optString("filename",it.optString("name",it.optString("path",it.optString("lang","Track "+it.optInt("index")))))}
+        val audioSource=data.optString("source_filename").ifBlank {data.optString("filename").ifBlank {"Source video"}}
         val checked=BooleanArray(items.size){true}
-        val wrap=screen(title,data.optString("filename"))
+        val wrap=screen(title,if(phase=="select_audio")audioSource else data.optString("filename"))
         val summary=label("",14,accent,true)
         val bar=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
         bar.addView(summary,LinearLayout.LayoutParams(0,-2,1f))
@@ -973,10 +984,32 @@ class MainActivity : AppCompatActivity() {
                 gravity=Gravity.CENTER;background=round(androidx.core.graphics.ColorUtils.blendARGB(surface,accent,.14f),null,10)
             },LinearLayout.LayoutParams(dp(44),dp(44)))
             val names=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(9),0,dp(5),0)}
-            names.addView(label(labels[i],15,white,true).apply {setTextIsSelectable(false)})
+            names.addView(label(if(phase=="select_audio")audioSource else labels[i],15,white,true).apply {
+                setTextIsSelectable(false);maxLines=2;ellipsize=TextUtils.TruncateAt.END
+            })
             val bytes=v.optLong("size",v.optLong("length",v.optLong("size_bytes",0L)))
             val detail=if(bytes>0) displayBytes(bytes) else v.optString("codec",v.optString("language","Item "+(i+1)))
-            names.addView(label(detail,12,muted))
+            if(phase=="select_audio") {
+                val badges=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+                val lang=labels[i]
+                val tone=when(lang.substringBefore(' ').uppercase(java.util.Locale.ROOT)) {
+                    "ENG"->Color.rgb(13,110,253)
+                    "HIN"->Color.rgb(230,126,34)
+                    "TAM","TEL"->Color.rgb(25,135,84)
+                    "MAL","KAN"->Color.rgb(111,66,193)
+                    "UNKNOWN"->muted
+                    else->accent
+                }
+                badges.addView(label(lang,11,readableOn(tone),true).apply{
+                    gravity=Gravity.CENTER;setPadding(dp(9),dp(3),dp(9),dp(3));background=round(tone,null,7)
+                })
+                val channelCount=v.optInt("channels",0)
+                badges.addView(label(detail.uppercase(java.util.Locale.ROOT)+(if(channelCount>0) "  •  "+channelCount+"ch" else ""),12,muted).apply {
+                    setPadding(dp(8),0,0,0);maxLines=1;ellipsize=TextUtils.TruncateAt.END
+                },LinearLayout.LayoutParams(0,-2,1f))
+                names.addView(badges,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(5)})
+                item.contentDescription=audioSource+", "+lang+", "+detail
+            } else names.addView(label(detail,12,muted))
             item.addView(names,LinearLayout.LayoutParams(0,-2,1f))
             val box=CheckBox(this).apply {
                 isChecked=true;buttonTintList=android.content.res.ColorStateList.valueOf(accent)

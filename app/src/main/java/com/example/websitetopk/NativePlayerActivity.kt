@@ -1,11 +1,18 @@
 package com.example.websitetopk
 
 import android.net.Uri
+import android.content.res.ColorStateList
+import android.media.audiofx.AudioEffect
+import android.media.audiofx.LoudnessEnhancer
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageButton
+import android.widget.SeekBar
 import android.widget.ScrollView
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -23,8 +30,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.C
+import androidx.media3.common.text.Cue
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -36,10 +43,12 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
-import androidx.media3.exoplayer.source.SingleSampleMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class NativePlayerActivity : AppCompatActivity() {
@@ -48,7 +57,39 @@ class NativePlayerActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var root: FrameLayout
     private lateinit var subBtn: ImageButton
-    private lateinit var audioBtn: ImageButton
+    private lateinit var volumeBtn: ImageButton
+    private lateinit var zoomBtn: ImageButton
+    private lateinit var subtitleOverlay: SubtitleView
+    private lateinit var head: LinearLayout
+    private lateinit var actions: LinearLayout
+    private var volumeSlider: SeekBar? = null
+    private var volumeValue: TextView? = null
+    private var volumePercent = PlaybackLogic.NORMAL_VOLUME
+    private var loudness: LoudnessEnhancer? = null
+    private var loudnessSession = 0
+    private var boosted = false
+    private var volumeUpdating = false
+    private var zoomPercent = 100
+    private var fillScreen = false
+    private var subtitleIndex: TimedCueIndex<Cue>? = null
+    private var subtitleOffsetUs = 0L
+    private var subtitleGeneration = 0
+    private var subtitleLoad: Future<*>? = null
+    private var lastCues: List<Cue> = emptyList()
+    private val playbackHandler = Handler(Looper.getMainLooper())
+    private var lastPositionSave = 0L
+    private val playbackTick = object : Runnable {
+        override fun run() {
+            if (player == null || isFinishing || isDestroyed) return
+            renderSubtitles()
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastPositionSave >= 5_000L) {
+                savePosition()
+                lastPositionSave = now
+            }
+            playbackHandler.postDelayed(this, 100L)
+        }
+    }
     private var optionPanel: View? = null
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var id: String
@@ -67,7 +108,13 @@ class NativePlayerActivity : AppCompatActivity() {
         id = intent.getStringExtra("id").orEmpty()
         title = intent.getStringExtra("title") ?: "Video"
         if (id.isBlank()) { finish(); return }
-        resumeMs = if (getSharedPreferences("bolt_ui",MODE_PRIVATE).getBoolean("start_beginning",false)) 0L else prefs.getLong(id,0L)
+        val startBeginning = getSharedPreferences("bolt_ui", MODE_PRIVATE).getBoolean("start_beginning", false)
+        resumeMs = PlaybackLogic.initialPosition(startBeginning, prefs.getLong(id, 0L), savedInstanceState?.getLong("resume_ms"))
+        playWhenReady = savedInstanceState?.getBoolean("play_when_ready", true) ?: true
+        volumePercent = savedInstanceState?.getInt("volume_pct", PlaybackLogic.NORMAL_VOLUME) ?: PlaybackLogic.NORMAL_VOLUME
+        zoomPercent = savedInstanceState?.getInt("zoom_pct", 100) ?: 100
+        fillScreen = savedInstanceState?.getBoolean("fill_screen", false) ?: false
+        getSharedPreferences("bolt_ui",MODE_PRIVATE).edit().putString("last_id",id).putString("last_title",title).apply()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
         root=FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -80,13 +127,28 @@ class NativePlayerActivity : AppCompatActivity() {
             isFocusable=true
         }
         root.addView(playerView,FrameLayout.LayoutParams(-1,-1))
+        playerView.addOnLayoutChangeListener { _,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom ->
+            if(right-left!=oldRight-oldLeft||bottom-top!=oldBottom-oldTop)applyZoom()
+        }
+        // External subtitles are rendered independently of the media timeline.
+        // A missing or malformed subtitle file can never stop the video/audio player.
+        playerView.subtitleView?.visibility = View.GONE
+        subtitleOverlay = SubtitleView(this).apply {
+            visibility = View.GONE
+            isFocusable = false
+            isClickable = false
+            setUserDefaultStyle()
+            setUserDefaultTextSize()
+            setBottomPaddingFraction(.08f)
+        }
+        root.addView(subtitleOverlay, FrameLayout.LayoutParams(-1,-1))
         playerView.findViewById<DefaultTimeBar>(androidx.media3.ui.R.id.exo_progress)?.apply {
             setPlayedColor(Color.rgb(13,110,253))
             setBufferedColor(Color.argb(140,255,255,255))
             setScrubberColor(Color.WHITE)
             setUnplayedColor(Color.argb(85,255,255,255))
         }
-        val head=LinearLayout(this).apply {
+        head=LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
             setPadding(dp(12),dp(8),dp(10),dp(8));background=glass()
         }
@@ -103,25 +165,26 @@ class NativePlayerActivity : AppCompatActivity() {
         } else head.addView(icon("settings","Player settings"){showPlayerSettings()},LinearLayout.LayoutParams(dp(44),dp(44)))
         head.addView(close,LinearLayout.LayoutParams(dp(44),dp(44)))
         root.addView(head,FrameLayout.LayoutParams(-1,-2,Gravity.TOP).apply { setMargins(dp(10),dp(8),dp(10),0) })
-        val actions=LinearLayout(this).apply {
+        actions=LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER
             background=glass();setPadding(dp(5),dp(2),dp(5),dp(2))
         }
         fun action(kind:String,description:String,f:()->Unit):ImageButton=icon(kind,description,f).apply {
             actions.addView(this,LinearLayout.LayoutParams(0,dp(44),1f).apply {setMargins(dp(3),dp(2),dp(3),dp(2))})
         }
-        audioBtn=action("audio","Audio track"){chooseAudio()}
+        volumeBtn=action("audio","Volume control"){showVolume()}
         subBtn=action("subtitles","Subtitles"){chooseSubtitles()}
-        action("fit","Fit or fill video") {
-            playerView.resizeMode=if(playerView.resizeMode==androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT)
-                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM else androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-        }
+        zoomBtn=action("fit","Fit, fill and crop video"){showZoomOptions()}
+        applyZoom()
+        refreshVolumeUi()
         action("retry","Retry playback"){savePosition();prepare(resumeMs,true)}
         root.addView(actions,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM).apply {
             setMargins(dp(10),0,dp(10),dp(78))
         })
         playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
-            head.visibility=if(optionPanel==null)visibility else View.GONE; actions.visibility=if(optionPanel==null)visibility else View.GONE
+            head.visibility=if(optionPanel==null)visibility else View.GONE
+            actions.visibility=if(optionPanel==null)visibility else View.GONE
+            subtitleOverlay.setBottomPaddingFraction(if(visibility==View.VISIBLE) .19f else .08f)
         })
         setContentView(root)
         playerView.requestFocus()
@@ -173,6 +236,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun closeOptions() {
         val old=optionPanel ?: return
         root.removeView(old);optionPanel=null
+        volumeSlider=null;volumeValue=null
         playerView.requestFocus();playerView.showController()
     }
     private fun optionList(title:String,subtitle:String,labels:List<String>,selected:Int=-1,onChoose:(Int)->Unit) {
@@ -202,12 +266,23 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         val list=ScrollView(this).apply{addView(rows,FrameLayout.LayoutParams(-1,-2))}
         panel.addView(list,LinearLayout.LayoutParams(-1,0,1f))
-        val landscape=resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val frame=if(landscape)FrameLayout.LayoutParams(minOf(dp(420),(resources.displayMetrics.widthPixels*.48).toInt()),-1,Gravity.END)
-            else FrameLayout.LayoutParams(-1,(resources.displayMetrics.heightPixels*.67).toInt(),Gravity.BOTTOM)
-        frame.setMargins(dp(8),dp(8),dp(8),dp(8))
-        root.addView(panel,frame);optionPanel=panel
+        presentPlayerPanel(panel)
         rows.getChildAt(selected.coerceIn(0,maxOf(labels.lastIndex,0)))?.requestFocus()
+    }
+    private fun panelLayout(): FrameLayout.LayoutParams {
+        val landscape=resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        return (if(landscape) FrameLayout.LayoutParams(minOf(dp(420),(resources.displayMetrics.widthPixels*.48).toInt()),-1,Gravity.END)
+            else FrameLayout.LayoutParams(-1,(resources.displayMetrics.heightPixels*.67).toInt(),Gravity.BOTTOM))
+            .apply { setMargins(dp(8),dp(8),dp(8),dp(8)) }
+    }
+    private fun presentPlayerPanel(panel: View) {
+        head.visibility=View.GONE;actions.visibility=View.GONE
+        root.addView(panel,panelLayout());optionPanel=panel
+    }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        optionPanel?.layoutParams = panelLayout()
+        applyZoom()
     }
     @Deprecated("Deprecated by Android API")
     override fun onBackPressed(){if(optionPanel!=null)closeOptions() else super.onBackPressed()}
@@ -216,7 +291,10 @@ class NativePlayerActivity : AppCompatActivity() {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(20_000, 90_000, 2_000, 4_000)
             .build()
-        return ExoPlayer.Builder(this).setLoadControl(loadControl).build().apply {
+        return ExoPlayer.Builder(this).setLoadControl(loadControl)
+            .setSeekBackIncrementMs(PlaybackLogic.SEEK_INCREMENT_MS)
+            .setSeekForwardIncrementMs(PlaybackLogic.SEEK_INCREMENT_MS)
+            .build().apply {
             addListener(object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     status.text = when (playbackState) {
@@ -225,7 +303,23 @@ class NativePlayerActivity : AppCompatActivity() {
                         Player.STATE_ENDED -> "$title  •  Finished"
                         else -> title
                     }
-                    if (playbackState == Player.STATE_ENDED) prefs.edit().remove(id).apply()
+                    if (playbackState == Player.STATE_ENDED) {
+                        resumeMs = 0L
+                        prefs.edit().remove(id).apply()
+                        clearRenderedSubtitles()
+                    } else if (playbackState == Player.STATE_READY) {
+                        applyVolume()
+                        renderSubtitles()
+                    }
+                }
+                override fun onAudioSessionIdChanged(audioSessionId: Int) { applyVolume() }
+                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                    renderSubtitles()
+                    if (reason == Player.DISCONTINUITY_REASON_SEEK) savePosition()
+                }
+                override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                    applyZoom()
+
                 }
                 override fun onPlayerError(error: PlaybackException) {
                     status.text = "$title  •  Playback unavailable. Retry or select another audio track."
@@ -241,12 +335,12 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun prepare(position: Long, shouldPlay: Boolean) {
         if (isFinishing) return
         val p = player ?: createPlayer().also { player = it; playerView.player = it }
-        // Off must disable embedded text tracks too, not merely remove external subtitles.
+        // All built-in text tracks stay disabled; our independently parsed external cues are the only visible subtitles.
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subtitle == null).build()
-        playerView.subtitleView?.visibility = if (subtitle == null) View.GONE else View.VISIBLE
-        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.6")
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+        playerView.subtitleView?.visibility = View.GONE
+        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.7")
             .setConnectTimeoutMs(15_000).setReadTimeoutMs(45_000)
         val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
         val videoItem = MediaItem.fromUri(BoltApi.stream(id))
@@ -258,25 +352,14 @@ class NativePlayerActivity : AppCompatActivity() {
             sources.add(FilteringMediaSource(videoSrc, C.TRACK_TYPE_VIDEO))
             sources.add(FilteringMediaSource(factory.createMediaSource(MediaItem.fromUri(BoltApi.stream(ext.optString("id")))), C.TRACK_TYPE_AUDIO))
         }
-        subtitle?.let { sub ->
-            val name = sub.optString("name").lowercase()
-            val mime = when {
-                name.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
-                name.endsWith(".ass") || name.endsWith(".ssa") -> MimeTypes.TEXT_SSA
-                else -> MimeTypes.TEXT_VTT
-            }
-            val config = MediaItem.SubtitleConfiguration.Builder(Uri.parse(BoltApi.stream(sub.optString("id"))))
-                .setMimeType(mime).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
-            sources.add(SingleSampleMediaSource.Factory(DefaultDataSource.Factory(this, http)).createMediaSource(config, C.TIME_UNSET))
-        }
         val source = if (sources.size == 1) sources[0] else MergingMediaSource(*sources.toTypedArray())
         p.setMediaSource(source, position.coerceAtLeast(0L))
         p.prepare()
         p.playWhenReady = shouldPlay
-        subBtn.setImageDrawable(PlayerIcon("subtitles",if(subtitle==null)Color.WHITE else Color.rgb(83,171,255)))
-        subBtn.contentDescription=if(subtitle==null)"Subtitles off" else "Subtitles on"
-        audioBtn.setImageDrawable(PlayerIcon("audio",if(audio==null)Color.WHITE else Color.rgb(83,171,255)))
-        audioBtn.contentDescription=if(audio==null)"Original audio" else "External audio"
+        refreshSubtitleUi()
+        applyVolume()
+        applyZoom()
+        renderSubtitles()
     }
 
     private fun fetchOptions() {
@@ -338,18 +421,233 @@ class NativePlayerActivity : AppCompatActivity() {
         if (!loadedOptions) { Toast.makeText(this, "Loading subtitles…", Toast.LENGTH_SHORT).show(); return }
         val labels = listOf("Off") + subtitles.map { it.optString("name") }
         optionList("Subtitles","Select subtitle track",labels,if(subtitle==null)0 else subtitles.indexOf(subtitle)+1){which->
-            savePosition();subtitle=if(which==0)null else subtitles[which-1]
-            prepare(resumeMs,playWhenReady)
+            selectSubtitle(if(which==0)null else subtitles[which-1])
         }
     }
+    private fun refreshSubtitleUi() {
+        subBtn.setImageDrawable(PlayerIcon("subtitles",if(subtitle==null)Color.WHITE else Color.rgb(83,171,255)))
+        subBtn.contentDescription=if(subtitle==null)"Subtitles off" else "Subtitles on"
+    }
+
+    private fun clearRenderedSubtitles() {
+        if (::subtitleOverlay.isInitialized) {
+            subtitleOverlay.setCues(emptyList())
+            subtitleOverlay.visibility=View.GONE
+        }
+        lastCues = emptyList()
+    }
+
+    private fun renderSubtitles() {
+        val p=player ?: return
+        val index=subtitleIndex
+        if (index==null || p.currentTimeline.isEmpty || p.playbackState==Player.STATE_ENDED) {
+            if (lastCues.isNotEmpty()) clearRenderedSubtitles()
+            return
+        }
+        val cues=index.at(p.currentPosition*1000L-subtitleOffsetUs)
+        if (cues != lastCues) {
+            lastCues=cues
+            subtitleOverlay.setCues(cues)
+            subtitleOverlay.visibility=if(cues.isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun selectSubtitle(next: JSONObject?) {
+        subtitleLoad?.cancel(true)
+        val generation=++subtitleGeneration
+        subtitle=null;subtitleIndex=null;subtitleOffsetUs=0L
+        clearRenderedSubtitles();refreshSubtitleUi()
+        if(next==null)return
+        val subId=next.optString("id")
+        val name=next.optString("name")
+        if (subId.isBlank()) {Toast.makeText(this,"Invalid subtitle track",Toast.LENGTH_SHORT).show();return}
+        Toast.makeText(this,"Loading subtitles…",Toast.LENGTH_SHORT).show()
+        subtitleLoad=executor.submit {
+            val result=runCatching {
+                val bytes=BoltApi.subtitleBytes(subId)
+                val parsed=SubtitleTrackParser.parse(name,bytes)
+                val offset=runCatching {
+                    BoltApi.obj("/subtitle_sync/"+Uri.encode(id)).optDouble("offset",0.0)
+                }.getOrDefault(0.0)
+                parsed to if(offset.isFinite()) (offset.coerceIn(-3600.0,3600.0)*1_000_000.0).toLong() else 0L
+            }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && generation==subtitleGeneration) {
+                    result.onSuccess { (index,offset)->
+                        subtitle=next;subtitleIndex=index;subtitleOffsetUs=offset
+                        refreshSubtitleUi();renderSubtitles()
+                    }.onFailure {
+                        android.util.Log.w("BoltNative","External subtitle could not be loaded")
+                        Toast.makeText(this,"Subtitle unavailable. Video continues without subtitles.",Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun volumeTone(): Int = if(volumePercent>100) Color.rgb(255,166,63) else Color.rgb(83,204,151)
+    private fun refreshVolumeUi() {
+        if (::volumeBtn.isInitialized) {
+            volumeBtn.setImageDrawable(PlayerIcon("audio", if(volumePercent==100)Color.WHITE else volumeTone()))
+            volumeBtn.contentDescription="Volume "+volumePercent+" percent"
+        }
+        volumeValue?.apply {
+            text=when {
+                volumePercent>100 && boosted -> "$volumePercent%  •  Boosted"
+                volumePercent>100 -> "$volumePercent%  •  Waiting for audio"
+                volumePercent==100 -> "100%  •  Normal"
+                else -> "$volumePercent%  •  Volume"
+            }
+            setTextColor(volumeTone())
+        }
+        volumeSlider?.let { slider ->
+            volumeUpdating=true
+            slider.progress=volumePercent
+            slider.progressTintList=ColorStateList.valueOf(volumeTone())
+            slider.thumbTintList=ColorStateList.valueOf(volumeTone())
+            volumeUpdating=false
+        }
+    }
+    private fun releaseBoost() {
+        runCatching { loudness?.release() }
+        loudness=null;loudnessSession=0;boosted=false
+    }
+    private fun applyVolume() {
+        val p=player ?: run { refreshVolumeUi();return }
+        p.volume=PlaybackLogic.playerVolume(volumePercent)
+        if(volumePercent<=100){releaseBoost();refreshVolumeUi();return}
+        val session=p.audioSessionId
+        if(session<=0){releaseBoost();refreshVolumeUi();return}
+        try {
+            if(loudness==null || loudnessSession!=session) {
+                releaseBoost()
+                loudness=LoudnessEnhancer(session)
+                loudnessSession=session
+            }
+            val effect=requireNotNull(loudness)
+            effect.setTargetGain(PlaybackLogic.gainMillibels(volumePercent))
+            check(effect.setEnabled(true)==AudioEffect.SUCCESS)
+            boosted=true
+        } catch(e:RuntimeException) {
+            releaseBoost();volumePercent=100;p.volume=1f
+            Toast.makeText(this,"Volume boost is unavailable on this device. Using normal volume.",Toast.LENGTH_LONG).show()
+        }
+        refreshVolumeUi()
+    }
+    private fun showVolume() {
+        optionPanel?.let { root.removeView(it) }
+        optionPanel=null;playerView.hideController()
+        val panel=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL;setPadding(dp(16),dp(14),dp(16),dp(16))
+            background=solid(Color.rgb(18,23,31),Color.rgb(62,72,88),18);isClickable=true
+        }
+        val header=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+        header.addView(TextView(this).apply {
+            text="Volume";textSize=21f;setTextColor(Color.WHITE);setTypeface(typeface,android.graphics.Typeface.BOLD)
+        },LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(icon("close","Close volume"){closeOptions()},LinearLayout.LayoutParams(dp(44),dp(44)))
+        panel.addView(header)
+        val valueLabel=TextView(this).apply {
+            textSize=26f;gravity=Gravity.CENTER;setTypeface(typeface,android.graphics.Typeface.BOLD)
+            setPadding(0,dp(28),0,dp(12))
+        }
+        volumeValue=valueLabel;panel.addView(valueLabel)
+        val slider=SeekBar(this).apply {
+            max=PlaybackLogic.MAX_VOLUME;progress=volumePercent;keyProgressIncrement=5
+            progressBackgroundTintList=ColorStateList.valueOf(Color.rgb(64,73,88))
+            isFocusable=true;contentDescription="Volume 0 to 300 percent"
+            setOnSeekBarChangeListener(object: SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar:SeekBar?, value:Int, fromUser:Boolean) {
+                    if(!volumeUpdating&&fromUser){volumePercent=value;applyVolume()}
+                }
+                override fun onStartTrackingTouch(seekBar:SeekBar?){}
+                override fun onStopTrackingTouch(seekBar:SeekBar?){}
+            })
+        }
+        volumeSlider=slider
+        panel.addView(slider,LinearLayout.LayoutParams(-1,dp(56)))
+        val ranges=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+        for((labelText,weight) in listOf("0%" to 1f,"100% Normal" to 2f,"300% Boost" to 2f)){
+            ranges.addView(TextView(this).apply {
+                text=labelText;textSize=12f;setTextColor(if(labelText.contains("Boost"))Color.rgb(255,166,63) else Color.rgb(83,204,151))
+                gravity=if(labelText=="0%")Gravity.START else if(labelText.contains("Boost"))Gravity.END else Gravity.CENTER
+            },LinearLayout.LayoutParams(0,-2,weight))
+        }
+        panel.addView(ranges)
+        panel.addView(TextView(this).apply {
+            text="Above 100% uses device audio enhancement. Increase carefully."
+            textSize=12f;setTextColor(Color.rgb(165,181,204));setPadding(0,dp(18),0,dp(12))
+        })
+        panel.addView(TextView(this).apply {
+            text="Reset to 100%";textSize=15f;gravity=Gravity.CENTER;setTextColor(Color.WHITE)
+            background=focusBackground();isFocusable=true;isClickable=true
+            setOnClickListener {volumePercent=100;applyVolume()}
+        },LinearLayout.LayoutParams(-1,dp(52)))
+        presentPlayerPanel(panel);refreshVolumeUi();slider.requestFocus()
+    }
+
+    private fun applyZoom() {
+        if(!::playerView.isInitialized)return
+        playerView.resizeMode=if(fillScreen) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        // Enlarge the actual SurfaceView-containing frame centered within the viewport.
+        // Keep the native hardware video surface and all controls/subtitle overlays unscaled.
+        val factor=PlaybackLogic.zoomFactor(zoomPercent)
+        playerView.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)?.let { content ->
+            val lp=content.layoutParams as? FrameLayout.LayoutParams ?: return@let
+            val width=if(zoomPercent==100||playerView.width<=0) -1 else (playerView.width*factor).toInt()
+            val height=if(zoomPercent==100||playerView.height<=0) -1 else (playerView.height*factor).toInt()
+            if(lp.width!=width||lp.height!=height||lp.gravity!=Gravity.CENTER) {
+                lp.width=width;lp.height=height;lp.gravity=Gravity.CENTER
+                content.layoutParams=lp
+            }
+        }
+        if(::zoomBtn.isInitialized){
+            zoomBtn.setImageDrawable(PlayerIcon("fit",if(fillScreen||zoomPercent>100)Color.rgb(83,171,255) else Color.WHITE))
+            zoomBtn.contentDescription=if(zoomPercent>100)"Video zoom $zoomPercent percent" else if(fillScreen)"Fill screen" else "Fit screen"
+        }
+    }
+    private fun showZoomOptions() {
+        val levels=listOf(110,125,135,150,175,200)
+        val labels=listOf("Fit  •  Original ratio","Fill screen  •  Crop edges") +
+            levels.map { "Zoom $it%  •  Crop encoded black bars" }
+        val selected=if(zoomPercent>100)levels.indexOf(zoomPercent).let{if(it<0)1 else it+2} else if(fillScreen)1 else 0
+        optionList("Video size","Fill or crop top/bottom black bars. Zoom crops edges.",labels,selected){which->
+            fillScreen=which>0;zoomPercent=if(which<2)100 else levels[which-2]
+            applyZoom()
+        }
+    }
+
     private fun savePosition() {
-        player?.let {
-            resumeMs = it.currentPosition.coerceAtLeast(0L)
-            playWhenReady = it.playWhenReady
-            if (it.playbackState != Player.STATE_ENDED && resumeMs > 0L) prefs.edit().putLong(id, resumeMs).apply()
+        val p=player ?: return
+        playWhenReady=p.playWhenReady
+        if(p.playbackState==Player.STATE_ENDED){resumeMs=0L;prefs.edit().remove(id).apply();return}
+        // Before a real timeline is known, retain the requested initial/resume position.
+        if (!p.currentTimeline.isEmpty) {
+            resumeMs=p.currentPosition.coerceAtLeast(0L)
+            prefs.edit().putLong(id,resumeMs).apply()
         }
     }
-    override fun onStart() { super.onStart(); if (::id.isInitialized) prepare(resumeMs, playWhenReady) }
-    override fun onStop() { savePosition(); playerView.player = null; player?.release(); player = null; super.onStop() }
-    override fun onDestroy() { executor.shutdownNow(); super.onDestroy() }
+    override fun onSaveInstanceState(outState:Bundle) {
+        savePosition()
+        outState.putLong("resume_ms",resumeMs);outState.putBoolean("play_when_ready",playWhenReady)
+        outState.putInt("volume_pct",volumePercent);outState.putInt("zoom_pct",zoomPercent);outState.putBoolean("fill_screen",fillScreen)
+        super.onSaveInstanceState(outState)
+    }
+    override fun onStart() {
+        super.onStart()
+        if (::id.isInitialized && !isFinishing) {
+            prepare(resumeMs,playWhenReady)
+            playbackHandler.removeCallbacks(playbackTick);playbackHandler.post(playbackTick)
+        }
+    }
+    override fun onPause() { savePosition();super.onPause() }
+    override fun onStop() {
+        playbackHandler.removeCallbacks(playbackTick)
+        savePosition();releaseBoost();clearRenderedSubtitles()
+        if(::playerView.isInitialized)playerView.player=null
+        val oldPlayer=player;player=null
+        oldPlayer?.release()
+        super.onStop()
+    }
+    override fun onDestroy() { playbackHandler.removeCallbacks(playbackTick);subtitleLoad?.cancel(true);executor.shutdownNow();super.onDestroy() }
 }

@@ -43,6 +43,43 @@ internal object BoltApi {
     fun obj(endpoint: String, payload: JSONObject? = null) = request(endpoint, payload) as JSONObject
     fun arr(endpoint: String) = request(endpoint) as JSONArray
 
+    /** Read a small user-selected Drive subtitle without involving the video stream. */
+    fun subtitleBytes(id: String): ByteArray {
+        require(id.isNotBlank())
+        val cap=8*1024*1024
+        val conn=URL(download(id)).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout=15_000;conn.readTimeout=25_000
+            conn.useCaches=false;conn.instanceFollowRedirects=false
+            conn.setRequestProperty("Accept-Encoding","identity")
+            conn.setRequestProperty("User-Agent","BoltServerAndroid/1.7")
+            val code=conn.responseCode
+            check(code==200||code==206) { "Subtitle server returned HTTP $code" }
+            val contentLength=conn.contentLengthLong
+            check(contentLength<0||contentLength<=cap) { "Subtitle file too large" }
+            val result=java.io.ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val buffer=ByteArray(8192)
+                while(true){
+                    if(Thread.currentThread().isInterrupted)throw java.io.InterruptedIOException("Subtitle selection cancelled")
+                    val count=input.read(buffer)
+                    if(count<0)break
+                    check(result.size()+count<=cap) { "Subtitle file too large" }
+                    result.write(buffer,0,count)
+                }
+            }
+            val bytes=result.toByteArray()
+            check(bytes.isNotEmpty()&&(contentLength<0||contentLength==bytes.size.toLong())) { "Incomplete subtitle file" }
+            if(code==206){
+                val range=Regex("bytes 0-(\\d+)/(\\d+)").matchEntire(conn.getHeaderField("Content-Range").orEmpty())
+                check(range!=null&&range.groupValues[1].toLong()+1==bytes.size.toLong()&&range.groupValues[2].toLong()==bytes.size.toLong()) {
+                    "Incomplete subtitle range"
+                }
+            }
+            return bytes
+        } finally {conn.disconnect()}
+    }
+
     fun stream(id: String) = path("stream_drive", id)
     fun download(id: String) = path("download_drive", id)
 }

@@ -1,0 +1,54 @@
+package com.example.websitetopk
+
+import org.junit.Test
+import org.junit.Assert.*
+
+class PlaybackLogicTest {
+    @Test fun newLaunchHonorsStartBeginning() {
+        assertEquals(0L,PlaybackLogic.initialPosition(true,90_000L))
+        assertEquals(90_000L,PlaybackLogic.initialPosition(false,90_000L))
+        assertEquals(0L,PlaybackLogic.initialPosition(false,-1L))
+    }
+    @Test fun sameSessionRestorationOverridesFreshLaunchSetting() {
+        assertEquals(22_000L,PlaybackLogic.initialPosition(true,90_000L,22_000L))
+        assertEquals(0L,PlaybackLogic.initialPosition(false,90_000L,0L))
+    }
+    @Test fun volumeClampsAndBoostIsLogarithmic() {
+        assertEquals(0f,PlaybackLogic.playerVolume(-10),0.0001f)
+        assertEquals(.5f,PlaybackLogic.playerVolume(50),0.0001f)
+        assertEquals(1f,PlaybackLogic.playerVolume(100),0.0001f)
+        assertEquals(1f,PlaybackLogic.playerVolume(300),0.0001f)
+        assertEquals(0,PlaybackLogic.gainMillibels(100))
+        assertEquals(602,PlaybackLogic.gainMillibels(200))
+        assertEquals(954,PlaybackLogic.gainMillibels(300))
+        assertEquals(954,PlaybackLogic.gainMillibels(999))
+    }
+    @Test fun seekAndZoomBounds() {
+        assertEquals(10_000L,PlaybackLogic.SEEK_INCREMENT_MS)
+        assertEquals(1f,PlaybackLogic.zoomFactor(20),0.0001f)
+        assertEquals(1.35f,PlaybackLogic.zoomFactor(135),0.0001f)
+        assertEquals(2f,PlaybackLogic.zoomFactor(999),0.0001f)
+    }
+    @Test fun captionsResolveGapsAndBackwardSeeks() {
+        val index=TimedCueIndex(listOf(
+            TimedCueIndex.Interval(1_000L,2_000L,listOf("A")),
+            TimedCueIndex.Interval(4_000L,5_000L,listOf("B"))
+        ),true)
+        assertEquals(emptyList<String>(),index.at(999))
+        assertEquals(listOf("A"),index.at(1_000))
+        assertEquals(emptyList<String>(),index.at(2_000))
+        assertEquals(listOf("B"),index.at(4_500))
+        assertEquals(listOf("A"),index.at(1_500))
+    }
+    @Test fun overlappingCaptionsMergeOrReplaceAccordingToFormat() {
+        val intervals=listOf(
+            TimedCueIndex.Interval(0L,4_000L,listOf("A")),
+            TimedCueIndex.Interval(1_000L,2_000L,listOf("B")))
+        val merged=TimedCueIndex(intervals,true)
+        assertEquals(listOf("A","B"),merged.at(1_500L))
+        assertEquals(listOf("A"),merged.at(2_500L))
+        val replaced=TimedCueIndex(intervals,false)
+        assertEquals(listOf("B"),replaced.at(1_500L))
+        assertEquals(emptyList<String>(),replaced.at(2_500L))
+    }
+}
