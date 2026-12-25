@@ -16,7 +16,7 @@ internal class NativeUpdate(private val context: Context) {
     private val prefs = context.getSharedPreferences("bolt_app_update", Context.MODE_PRIVATE)
     private val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     private fun id() = prefs.getLong("download", -1L)
-    private fun file(version: String): File = File(directory(), "Bolt-Server-$version.apk")
+    private fun file(version: String): File = File(directory(), "Bolt-Downloader-$version.apk")
     private fun directory(): File = File(requireNotNull(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)), "bolt-updates")
     private fun installedVersion() = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
     fun pendingVersion(): String? {
@@ -30,7 +30,7 @@ internal class NativeUpdate(private val context: Context) {
     }
     fun start(release: Release) {
         require(release.version.matches(Regex("[0-9]+[.][0-9]+[.][0-9]+")))
-        require(release.url == "https://github.com/immoIT/web2apk/releases/download/bolt-native-v"+release.version+"/Bolt-Server-native-tv-release.apk")
+        require(release.url == "https://github.com/immoIT/web2apk/releases/download/bolt-downloader-native-v"+release.version+"/Bolt-Downloader-native-tv-release.apk")
         if (id() >= 0) manager.remove(id())
         prefs.edit().clear().apply()
         val dir = directory()
@@ -38,7 +38,7 @@ internal class NativeUpdate(private val context: Context) {
         val dest = file(release.version)
         if (dest.exists()) require(dest.delete()) { "Unable to replace previous update" }
         val request = DownloadManager.Request(Uri.parse(release.url))
-            .setTitle("Bolt Server "+release.version)
+            .setTitle("Bolt Downloader "+release.version)
             .setMimeType("application/vnd.android.package-archive")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, "bolt-updates/"+dest.name)

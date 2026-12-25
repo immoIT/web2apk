@@ -1,12 +1,12 @@
-# Bolt Server Native Android
+# Bolt Downloader Native Android
 
-Native Kotlin UI, not a WebView. Connects to the configured, existing HTTPS Bolt Server endpoint; it never starts or modifies the server automatically.
+Native Kotlin UI, not a WebView. Connects to the production endpoint https://az-curl-v2.bsr-builds.workers.dev; it never starts or modifies the server automatically. The package is com.boltdownloader.app and the permanent signing certificate is retained. The new release channel (bolt-downloader-native-v*) is separate from the previous com.boltserver.app channel; first installation is separate and subsequent releases support in-place upgrades.
 
 - Native Drive folder navigation, search, refresh, file options, device downloads, explicit confirmation for deletion and folder locking.
 - Android Media3 / ExoPlayer with native TV remote controls, media buffer and resume playback. Alternate audio uses one merged media timeline; SRT, VTT and ASS/SSA subtitle selection.
 - Socket.IO live task progress, pause/resume/cancel, direct/torrent selection, audio/subtitle extraction and YouTube format selection. The server owns the actual downloads and uploads.
 - Native server streaming settings and offline state. Requires an online Bolt Server session.
-- Original Bolt icon, Android phone, tablet and TV launcher, API 24–35, package com.boltserver.app. Branch-only test signing; never for Play Store production distribution without a private release key.
+- Original Bolt icon, Android phone, tablet and TV launcher, API 24–35, package com.boltdownloader.app. Permanently signed native APK.
 - No on-device playback or TV hardware verification is implied by a successful Gradle build. The initial native client does not implement parity for every optional website interaction (e.g. subtitle timing offset editing, local subtitle uploads, manual ZIP extraction).
 
 ## UI parity update (v1.2.0)

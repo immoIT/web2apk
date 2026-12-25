@@ -575,7 +575,7 @@ class MainActivity : AppCompatActivity() {
         (newerVersion ?: updater.pendingVersion())?.let { version ->
             val update=card()
             sectionHeader(update,"↑","Update available")
-            update.addView(label("Bolt Server "+version,15,white,true))
+            update.addView(label("Bolt Downloader "+version,15,white,true))
             addUpdateControls(update, false)
             content.addView(update)
         }
@@ -1033,7 +1033,7 @@ class MainActivity : AppCompatActivity() {
     private fun fetchSettings() {
         work({ BoltApi.obj("/stream_settings").optJSONObject("settings") ?: JSONObject() }, { settings = it; if (section == "Settings") render() })
     }
-    private fun versionParts(value:String)=value.removePrefix("bolt-native-v").split(".").map{it.toIntOrNull()?:0}
+    private fun versionParts(value:String)=value.removePrefix("bolt-downloader-native-v").split(".").map{it.toIntOrNull()?:0}
     private fun newer(a:String,b:String):Boolean {
         val x=versionParts(a);val y=versionParts(b)
         for(i in 0 until maxOf(x.size,y.size)){
@@ -1051,16 +1051,16 @@ class MainActivity : AppCompatActivity() {
             val conn=endpoint.openConnection() as java.net.HttpURLConnection
             conn.connectTimeout=10000;conn.readTimeout=10000
             conn.setRequestProperty("Accept","application/vnd.github+json")
-            conn.setRequestProperty("User-Agent","BoltServerAndroid/"+installedVersion)
+            conn.setRequestProperty("User-Agent","BoltDownloaderAndroid/"+installedVersion)
             try {
                 if(conn.responseCode!=200)error("Update service HTTP "+conn.responseCode)
                 val releases=JSONArray(conn.inputStream.bufferedReader().use{it.readText()}).objects()
                 var best:NativeUpdate.Release?=null
                 releases.filter{!it.optBoolean("draft")}.forEach{release->
                     val tag=release.optString("tag_name")
-                    if(tag.matches(Regex("bolt-native-v[0-9]+[.][0-9]+[.][0-9]+"))) {
-                        val version=tag.removePrefix("bolt-native-v")
-                        val asset=(release.optJSONArray("assets")?:JSONArray()).objects().firstOrNull{it.optString("name")=="Bolt-Server-native-tv-release.apk"}
+                    if(tag.matches(Regex("bolt-downloader-native-v[0-9]+[.][0-9]+[.][0-9]+"))) {
+                        val version=tag.removePrefix("bolt-downloader-native-v")
+                        val asset=(release.optJSONArray("assets")?:JSONArray()).objects().firstOrNull{it.optString("name")=="Bolt-Downloader-native-tv-release.apk"}
                         val url=asset?.optString("browser_download_url").orEmpty()
                         if(url.startsWith("https://github.com/immoIT/web2apk/releases/download/"+tag+"/") && newer(version,installedVersion) && (best==null||newer(version,best!!.version)))best=NativeUpdate.Release(version,url,asset?.optLong("size") ?: 0L,asset?.optString("digest").orEmpty())
                     }
@@ -1145,7 +1145,7 @@ class MainActivity : AppCompatActivity() {
             if(android.os.Build.VERSION.SDK_INT>=26 && !packageManager.canRequestPackageInstalls()) {
                 awaitingInstallPermission=true
                 runCatching { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+packageName))) }
-                    .onFailure { awaitingInstallPermission=false;toast("Allow installation from Bolt Server in Android settings.") }
+                    .onFailure { awaitingInstallPermission=false;toast("Allow installation from Bolt Downloader in Android settings.") }
             } else launchInstaller(file)
             pollAppUpdate()
         }, {err->
