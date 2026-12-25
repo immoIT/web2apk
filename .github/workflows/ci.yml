@@ -1,4 +1,4 @@
-name: Build Website APK
+name: Build Bolt Native APK
 
 on:
   push:
@@ -16,8 +16,8 @@ jobs:
       WEB_URL: "https://tg.bsr-builds.workers.dev"
       APP_NAME: "Bolt Server"
       PACKAGE_NAME: "com.boltserver.app"
-      VERSION_NAME: "1.0.0"
-      VERSION_CODE: "1"
+      VERSION_NAME: "1.1.0"
+      VERSION_CODE: "2"
       MIN_SDK: "24"
       TARGET_SDK: "35"
       ORIENTATION: "unspecified"
@@ -355,10 +355,10 @@ jobs:
           set -Eeuo pipefail
           mkdir -p dist diagnostics
           if [[ -f app/build/outputs/apk/debug/app-debug.apk ]]; then
-            cp app/build/outputs/apk/debug/app-debug.apk "dist/${APP_NAME// /-}-debug.apk"
+            cp app/build/outputs/apk/debug/app-debug.apk "dist/${APP_NAME// /-}-native-debug.apk"
           fi
           if [[ -f app/build/outputs/apk/release/app-release.apk ]]; then
-            cp app/build/outputs/apk/release/app-release.apk "dist/${APP_NAME// /-}-tv-compatible-release.apk"
+            cp app/build/outputs/apk/release/app-release.apk "dist/${APP_NAME// /-}-native-tv-release.apk"
           fi
           {
             echo '=== Git status ==='
@@ -389,7 +389,7 @@ jobs:
         if: success() && hashFiles('dist/*.apk') != ''
         uses: actions/upload-artifact@v7
         with:
-          name: website-to-apk
+          name: bolt-server-native-apk
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
@@ -398,7 +398,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: website-to-apk-build-logs
+          name: bolt-server-native-build-logs
           path: |
             build-logs/**
             diagnostics.tar.gz
@@ -412,7 +412,7 @@ jobs:
         run: |
           set +e
           echo '================ BUILD FAILED ================'
-          echo 'Step logs are available in the website-to-apk-build-logs artifact.'
+          echo 'Step logs are available in the bolt-server-native-build-logs artifact.'
           echo 'Last errors/warnings:'
           grep -RniE '(^|[[:space:]])(ERROR|FAILURE|Exception|Caused by:|warning:)' build-logs app/build 2>/dev/null | tail -n 200 || true
           echo '================================================'
