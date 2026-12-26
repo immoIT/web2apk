@@ -127,14 +127,16 @@ class MainActivity : AppCompatActivity() {
     private var loading = false
     private var includeLocked = false
     private var filter = ""
+    private var autoExpandSearch = false
     private var socket: Socket? = null
     private var ram = ""
     private var serverStatus = "Connecting to server"
     private val tasks = linkedMapOf<String, JSONObject>()
+    private val pendingPauseAcks=mutableMapOf<String,Int>()
     private var started = false
     private var pendingDialog: String? = null
     private val asked = mutableSetOf<String>()
-    private data class TaskViews(val phase: String, val title: TextView, val detail: TextView, val progress: ProgressBar)
+    private data class TaskViews(val phase: String, val title: TextView, val detail: TextView, val size: TextView, val progress: ProgressBar, val pauseResume: Button?)
     private val taskViews = mutableMapOf<String, TaskViews>()
     private val isTv: Boolean get() =
         (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
@@ -527,7 +529,12 @@ class MainActivity : AppCompatActivity() {
             socket = s
             s.on(Socket.EVENT_CONNECT) {
                 runOnUiThread {
-                    if (!isDestroyed) { setStatus("Server online"); s.emit("request_active_downloads") }
+                    if (!isDestroyed) {
+                        pendingPauseAcks.clear()
+                        tasks.values.forEach { it.put("paused",false) }
+                        refreshTaskUi()
+                        setStatus("Server online"); s.emit("request_active_downloads")
+                    }
                 }
             }
             s.on(Socket.EVENT_DISCONNECT) { runOnUiThread { if (!isDestroyed) setStatus("Server disconnected") } }
@@ -543,15 +550,26 @@ class MainActivity : AppCompatActivity() {
             s.on("download_paused") { args ->
                 val d = args.firstOrNull() as? JSONObject ?: return@on
                 runOnUiThread {
-                    tasks[d.optString("download_id")]?.put("paused", true)
-                    refreshTaskUi()
+                    val id=d.optString("download_id")
+                    val pending=pendingPauseAcks[id] ?: 0
+                    val localAck=pending>0 && !d.optBoolean("silent")
+                    if(localAck) {
+                        if(pending==1) pendingPauseAcks.remove(id) else pendingPauseAcks[id]=pending-1
+                    }
+                    // A delayed acknowledgement must not undo a newer local Resume.
+                    if(NativeUiLogic.applyPauseAck(localAck,tasks[id]?.optBoolean("paused")==true))
+                        setTaskPaused(id,true)
                 }
+            }
+            s.on("download_resumed") { args ->
+                val d = args.firstOrNull() as? JSONObject ?: return@on
+                runOnUiThread { setTaskPaused(d.optString("download_id"), false) }
             }
             s.on("download_complete") { args ->
                 val d = args.firstOrNull() as? JSONObject ?: return@on
                 runOnUiThread {
                     val taskId = d.optString("download_id")
-                    tasks.remove(taskId); asked.remove(taskId); toast("Task complete")
+                    tasks.remove(taskId); asked.remove(taskId); pendingPauseAcks.remove(taskId); toast("Task complete")
                     refreshTaskUi()
                     if (section == "Library" || section == "Dashboard") refreshLibrary()
                 }
@@ -560,7 +578,7 @@ class MainActivity : AppCompatActivity() {
                 val d = args.firstOrNull() as? JSONObject ?: return@on
                 runOnUiThread {
                     val taskId = d.optString("download_id")
-                    tasks.remove(taskId); asked.remove(taskId)
+                    tasks.remove(taskId); asked.remove(taskId); pendingPauseAcks.remove(taskId)
                     toast(d.optString("error", "Task failed").take(180))
                     refreshTaskUi()
                 }
@@ -690,7 +708,7 @@ class MainActivity : AppCompatActivity() {
         }
         presentPanel(wrap)
     }
-    private fun renderNode(parent: LinearLayout,n: DriveNode,depth: Int) {
+    private fun renderNode(parent: LinearLayout,n: DriveNode,depth: Int,ancestors: List<String> = emptyList()) {
         val card=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; background=round(surface,lineColor,8)
             setPadding(dp(6),dp(3),dp(6),dp(3))
@@ -701,7 +719,7 @@ class MainActivity : AppCompatActivity() {
         r.addView(label(display,22,if(n.folder) Color.rgb(255,193,7) else accent,true))
         val name=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; isFocusable=true; isClickable=true; background=selectable(surface,true)
-            tag="node-"+n.id; setOnClickListener { openNode(n) }
+            tag="node-"+n.id; setOnClickListener { openNode(n,ancestors) }
             setPadding(dp(4),dp(5),dp(4),dp(5))
         }
         name.addView(label(n.name,if (isTv) 16 else 14,white,true).apply { maxLines=2;ellipsize=TextUtils.TruncateAt.END })
@@ -710,8 +728,8 @@ class MainActivity : AppCompatActivity() {
         if(!n.folder && n.playable) r.addView(iconButton("▶","Play file",accent) { openNode(n) })
         r.addView(iconButton("⋮",if(n.folder) "Folder options" else "File options",muted) { fileOptions(n) })
         card.addView(r)
-        if(n.folder && (n.id in expandedFolders || filter.isNotBlank())) {
-            n.children.filter { matches(it) }.forEach { renderNode(card,it,depth+1) }
+        if(n.folder && (n.id in expandedFolders || autoExpandSearch)) {
+            n.children.filter { matches(it) }.forEach { renderNode(card,it,depth+1,ancestors+n.id) }
         }
         parent.addView(card)
     }
@@ -719,13 +737,18 @@ class MainActivity : AppCompatActivity() {
         val field = input("Search this folder", filter)
         val wrap=screen("Search library","Find files and folders")
         val body=screenBody(wrap);body.addView(field)
-        body.addView(button("Clear search"){dismissPanel();filter="";libraryPage=0;refreshLibraryUi()})
-        screenActions(wrap,"Cancel","Search"){dismissPanel();filter=field.text.toString().trim();libraryPage=0;refreshLibraryUi()}
+        body.addView(button("Clear search"){dismissPanel();filter="";autoExpandSearch=false;expandedFolders.clear();libraryPage=0;refreshLibraryUi()})
+        screenActions(wrap,"Cancel","Search"){
+            dismissPanel();filter=field.text.toString().trim();autoExpandSearch=filter.isNotBlank()
+            expandedFolders.clear();libraryPage=0;refreshLibraryUi()
+        }
         presentPanel(wrap)
     }
-    private fun openNode(n: DriveNode) {
+    private fun openNode(n: DriveNode, ancestors: List<String> = emptyList()) {
         if (n.folder) {
-            if(!expandedFolders.add(n.id)) expandedFolders.remove(n.id)
+            val path=NativeUiLogic.nextFolderPath(expandedFolders,ancestors,n.id,autoExpandSearch)
+            autoExpandSearch=false
+            expandedFolders.clear();expandedFolders.addAll(path)
             refreshLibraryUi()
         } else if(n.playable) {
             themePrefs.edit().putString("last_id",n.id).putString("last_title",n.name).apply()
@@ -865,16 +888,14 @@ class MainActivity : AppCompatActivity() {
         val panel=card()
         sectionHeader(panel,if(torrent) "∩" else "↗", if(torrent) "Torrent Downloader" else "Direct URL Downloader", if(torrent) info else accent)
         val link = input(if (torrent) "Paste Magnet Link" else "http://example.com/video.mp4", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        val extract = CheckBox(widgetContext).apply { tag="extract-zip";text = "Extract ZIP after download"; setTextColor(white); isChecked = false }
         inputRow(panel,link,"↓",if(torrent)info else accent) {
             val url = link.text.toString().trim()
             val valid = if (torrent) url.startsWith("magnet:", true) || webUrl(url) && Uri.parse(url).path.orEmpty().lowercase().endsWith(".torrent") else webUrl(url)
             if (!valid) { toast("Enter a valid URL"); return@inputRow }
-            if (emit("start_download", BoltApi.json("url" to url, "mode" to if (torrent) "torrent" else "direct", "filename_mode" to "auto", "extract_zip" to (!torrent && extract.isChecked)))) {
+            if (emit("start_download", BoltApi.json("url" to url, "mode" to if (torrent) "torrent" else "direct", "filename_mode" to "auto", "extract_zip" to false))) {
                 if(section!="Dashboard") navigate("Tasks") else toast("Task requested — select options in Active Tasks")
             }
         }
-        if (!torrent) panel.addView(extract)
         parent.addView(panel)
     }
     private var generatedDriveLink=""
@@ -964,8 +985,16 @@ class MainActivity : AppCompatActivity() {
     private fun receiveTask(data: JSONObject) {
         val id=data.optString("download_id")
         if(id.isBlank()) return
-        if (!data.has("paused") && tasks[id]?.optBoolean("paused") == true && data.optString("speed") == "Paused") data.put("paused", true)
-        if(tasks[id]?.optString("phase")!=data.optString("phase"))asked.remove(id)
+        val previous=tasks[id]
+        val phaseChanged=previous?.optString("phase")!=data.optString("phase")
+        val explicitPaused=if(data.has("paused") && !data.isNull("paused")) data.optBoolean("paused") else null
+        data.put("paused",NativeUiLogic.pausedOnProgress(previous?.optBoolean("paused")==true,explicitPaused,phaseChanged))
+        if(!data.has("mode")) previous?.optString("mode")?.takeIf{it.isNotBlank()}?.let{data.put("mode",it)}
+        if(!NativeUiLogic.hasFileSize(data.opt("total_size")) &&
+            (!phaseChanged || data.optString("mode")=="direct")) {
+            previous?.opt("total_size")?.takeIf{NativeUiLogic.hasFileSize(it)}?.let{data.put("total_size",it)}
+        }
+        if(phaseChanged)asked.remove(id)
         tasks[id]=data
         val parts=taskViews[id]
         val phase=data.optString("phase","working")
@@ -973,10 +1002,30 @@ class MainActivity : AppCompatActivity() {
         else refreshTaskUi()
         if(section in listOf("Tasks","Dashboard","Torrent","Direct") && started && phase.startsWith("select_") && id !in asked && pendingDialog==null && activePanel==null) showSelection(data)
     }
+    private fun setTaskPaused(id: String, paused: Boolean) {
+        val current=tasks[id] ?: return
+        current.put("paused",paused)
+        val parts=taskViews[id]
+        if(parts!=null && parts.phase==current.optString("phase","working")) updateTaskParts(parts,current)
+        else refreshTaskUi()
+    }
     private fun updateTaskParts(parts:TaskViews,data:JSONObject) {
         parts.title.text=data.optString("filename","Task")
-        parts.detail.text=listOf(data.optString("mode"),data.optString("phase"),data.optString("speed"),"ETA "+data.optString("eta")).filter{it.isNotBlank()}.joinToString("  •  ")
+        val paused=data.optBoolean("paused")
+        val phase=data.optString("phase")
+        val mode=data.optString("mode")
+        parts.detail.text=listOf(mode,if(paused) "Paused" else phase,
+            if(paused) "" else data.optString("speed"),if(paused) "" else "ETA "+data.optString("eta"))
+            .filter{it.isNotBlank()}.joinToString("  •  ")
+        val size=NativeUiLogic.taskFileSize(mode,phase,data.opt("total_size"),data.opt("downloaded"))
+        parts.size.text=size.orEmpty()
+        parts.size.visibility=if(size==null) View.GONE else View.VISIBLE
         parts.progress.progress=data.optDouble("percentage",0.0).toInt().coerceIn(0,100)
+        parts.pauseResume?.apply {
+            text=if(paused) "▶" else "Ⅱ"
+            contentDescription=if(paused) "Resume task" else "Pause task"
+            setTextColor(if(paused) success else accent)
+        }
     }
     private fun refreshTaskUi() {
         val target=taskContainer ?: return
@@ -993,7 +1042,11 @@ class MainActivity : AppCompatActivity() {
                 background=round(surface,lineColor,9);setPadding(dp(8),dp(15),dp(8),dp(15))
                 layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) }
             }
-            empty.addView(label("▣",36,muted));empty.addView(label("No active tasks running",14,muted))
+            empty.addView(label("▣",36,muted).apply { gravity=Gravity.CENTER },
+                LinearLayout.LayoutParams(-1,-2))
+            empty.addView(label("No active tasks running",14,muted).apply {
+                gravity=Gravity.CENTER;textAlignment=View.TEXT_ALIGNMENT_CENTER
+            },LinearLayout.LayoutParams(-1,-2))
             target.addView(empty)
         }
         for((id,data) in tasks) {
@@ -1003,18 +1056,25 @@ class MainActivity : AppCompatActivity() {
                 layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) }
             }
             val name=label("",15,white,true);val detail=label("",12,muted)
+            val size=label("",12,muted)
             val phase=data.optString("phase","working")
-            c.addView(name);c.addView(detail)
+            c.addView(name);c.addView(detail);c.addView(size)
             val p=ProgressBar(widgetContext,null,android.R.attr.progressBarStyleHorizontal).apply {
                 max=100;progressTintList=android.content.res.ColorStateList.valueOf(accent)
                 progressBackgroundTintList=android.content.res.ColorStateList.valueOf(lineColor)
             }
             c.addView(p,LinearLayout.LayoutParams(-1,dp(15)))
-            val parts=TaskViews(phase,name,detail,p);taskViews[id]=parts;updateTaskParts(parts,data)
+            val pauseResume=if(phase.startsWith("select_")) null else iconButton("Ⅱ","Pause task",accent) {
+                val current=tasks[id] ?: return@iconButton
+                val paused=current.optBoolean("paused")
+                if(emit(if(paused) "resume_download" else "pause_download",BoltApi.json("download_id" to id))) {
+                    if(!paused) pendingPauseAcks[id]=(pendingPauseAcks[id] ?: 0)+1
+                    setTaskPaused(id,!paused)
+                }
+            }.apply {tag="pause-resume-"+id}
+            val parts=TaskViews(phase,name,detail,size,p,pauseResume);taskViews[id]=parts;updateTaskParts(parts,data)
             if(phase.startsWith("select_")) row(c,button("Choose items") { showSelection(data) }.apply {tag="select-"+id})
-            else row(c,
-                iconButton("Ⅱ","Pause task",accent) { emit("pause_download",BoltApi.json("download_id" to id)) }.apply {tag="pause-"+id},
-                iconButton("▶","Resume task",success) { emit("resume_download",BoltApi.json("download_id" to id)); data.put("paused",false) }.apply {tag="resume-"+id},
+            else row(c,pauseResume!!,
                 iconButton("×","Cancel task",danger) { confirm("Cancel this task?",data.optString("filename")) { if(emit("cancel_download",BoltApi.json("download_id" to id))){tasks.remove(id);refreshTaskUi()} } }.apply{tag="cancel-"+id})
             if(phase.startsWith("select_")) row(c,iconButton("×","Cancel task",danger) { confirm("Cancel task?",data.optString("filename")) { if(emit("cancel_download",BoltApi.json("download_id" to id))){tasks.remove(id);refreshTaskUi()} } })
             target.addView(c)
