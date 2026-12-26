@@ -11,6 +11,13 @@ internal object PlaybackLogic {
     }
     fun displayMode(fill: Boolean, zoom: Int): DisplayMode =
         if (zoom > 100) DisplayMode.ZOOM else if (fill) DisplayMode.FILL else DisplayMode.FIT
+    /** Stretch vertically only when Fit would leave top/bottom letterboxing.
+     * Narrower videos keep their side bars; unknown dimensions safely remain Fit. */
+    fun shouldStretchVertically(videoWidth: Int, videoHeight: Int, pixelRatio: Float,
+                                viewportWidth: Int, viewportHeight: Int): Boolean =
+        videoWidth > 0 && videoHeight > 0 && viewportWidth > 0 && viewportHeight > 0 &&
+            pixelRatio.isFinite() && pixelRatio > 0f &&
+            videoWidth.toDouble() * pixelRatio * viewportHeight > viewportWidth.toDouble() * videoHeight
     val SUBTITLE_SIZES = listOf(60, 75, 90, 100, 110, 125, 150)
     // Use the shorter viewport edge rather than portrait height; avoid giant phone captions.
     fun subtitleTextPixels(width: Int, height: Int, percent: Int): Float =

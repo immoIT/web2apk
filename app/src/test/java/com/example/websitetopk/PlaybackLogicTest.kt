@@ -54,6 +54,21 @@ class PlaybackLogicTest {
         assertEquals(fit,fit.next().next().next())
         assertEquals(PlaybackLogic.DisplayMode.ZOOM,PlaybackLogic.displayMode(true,135))
     }
+    @Test fun fillStretchesOnlyWideLetterboxedVideo() {
+        assertTrue(PlaybackLogic.shouldStretchVertically(1920,800,1f,1920,1080))
+        assertTrue(PlaybackLogic.shouldStretchVertically(1920,1080,1f,1080,2400))
+        assertFalse(PlaybackLogic.shouldStretchVertically(1440,1080,1f,1920,1080))
+        assertFalse(PlaybackLogic.shouldStretchVertically(1080,1920,1f,1920,1080))
+        assertFalse(PlaybackLogic.shouldStretchVertically(1920,1080,1f,1920,1080))
+    }
+    @Test fun fillUsesDisplayedAspectRatioAndHandlesUnknownSize() {
+        assertTrue(PlaybackLogic.shouldStretchVertically(720,480,2f,1920,1080))
+        assertFalse(PlaybackLogic.shouldStretchVertically(720,480,1f,1920,1080))
+        assertFalse(PlaybackLogic.shouldStretchVertically(0,0,1f,1920,1080))
+        assertFalse(PlaybackLogic.shouldStretchVertically(1920,800,1f,0,0))
+        assertFalse(PlaybackLogic.shouldStretchVertically(1920,800,Float.NaN,1920,1080))
+        assertFalse(PlaybackLogic.shouldStretchVertically(1920,800,0f,1920,1080))
+    }
     @Test fun subtitleSizingUsesShorterViewportAndUserScale() {
         assertEquals(48.6f,PlaybackLogic.subtitleTextPixels(1080,2400,100),.001f)
         assertEquals(48.6f,PlaybackLogic.subtitleTextPixels(2400,1080,100),.001f)

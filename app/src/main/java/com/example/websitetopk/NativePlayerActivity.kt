@@ -654,7 +654,17 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun applyZoom() {
         if(!::playerView.isInitialized)return
-        playerView.resizeMode=if(fillScreen) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        val displayMode=PlaybackLogic.displayMode(fillScreen,zoomPercent)
+        val size=player?.videoSize
+        // Fill removes only player-generated top/bottom bars, never cropping horizontal pixels.
+        // For narrower (pillarboxed) video retain Fit rather than stretching sideways.
+        playerView.resizeMode=when(displayMode) {
+            PlaybackLogic.DisplayMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            PlaybackLogic.DisplayMode.FILL -> if(size!=null && PlaybackLogic.shouldStretchVertically(
+                size.width,size.height,size.pixelWidthHeightRatio,playerView.width,playerView.height))
+                    AspectRatioFrameLayout.RESIZE_MODE_FILL else AspectRatioFrameLayout.RESIZE_MODE_FIT
+            PlaybackLogic.DisplayMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        }
         // Enlarge the actual SurfaceView-containing frame centered within the viewport.
         // Keep the native hardware video surface and all controls/subtitle overlays unscaled.
         val factor=PlaybackLogic.zoomFactor(zoomPercent)
