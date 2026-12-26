@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var sidebarContainer: LinearLayout? = null
     private lateinit var appHost: FrameLayout
     private lateinit var baseScreen: View
+    private lateinit var widgetContext: Context
     private var activePanel: View? = null
     private var onPanelClosed: (() -> Unit)? = null
     private var newerVersion: String? = null
@@ -128,6 +129,7 @@ class MainActivity : AppCompatActivity() {
     private var filter = ""
     private var socket: Socket? = null
     private var ram = ""
+    private var serverStatus = "Connecting to server"
     private val tasks = linkedMapOf<String, JSONObject>()
     private var started = false
     private var pendingDialog: String? = null
@@ -145,6 +147,18 @@ class MainActivity : AppCompatActivity() {
         section = savedInstanceState?.getString("section") ?: "Dashboard"
         previousSection = savedInstanceState?.getString("previous_section") ?: "Dashboard"
         previousScroll = savedInstanceState?.getInt("previous_scroll") ?: 0
+        buildScreen()
+        connectSocket()
+        refreshLibrary()
+        checkAppUpdate(false)
+    }
+
+    // Rebuild only the view tree. The Activity, socket, executor, cached library,
+    // active task map, pagination, filters, settings and update state stay alive.
+    private fun buildScreen() {
+        widgetContext=android.view.ContextThemeWrapper(this,
+            if(darkMode) R.style.Theme_Bolt_Dark else R.style.Theme_Bolt_Light)
+        sidebarContainer=null
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -169,15 +183,14 @@ class MainActivity : AppCompatActivity() {
         brand.addView(header); brand.addView(sub)
         top.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
         top.addView(iconButton(if (darkMode) "☀" else "☾", "Toggle light and dark theme") {
-            themePrefs.edit().putBoolean("dark", !darkMode).apply()
-            recreate()
-        })
+            applyAppearance(selectedTheme,!darkMode)
+        }.apply { tag="theme-toggle" })
         settingsToggle=iconButton("⚙","Settings"){toggleSettings()}
         top.addView(settingsToggle)
         status = label("●", 17, muted, true).apply {
-            contentDescription = "Connecting to server"
             setPadding(dp(7), dp(3), dp(7), dp(3))
         }
+        setStatus(serverStatus)
         top.addView(status)
         root.addView(top, LinearLayout.LayoutParams(-1, dp(58)))
         val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -204,14 +217,58 @@ class MainActivity : AppCompatActivity() {
         appHost=FrameLayout(this)
         appHost.addView(root,FrameLayout.LayoutParams(-1,-1))
         setContentView(appHost)
+        ViewCompat.requestApplyInsets(root)
         window.statusBarColor = bg; window.navigationBarColor = bg
-        if (!darkMode) window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or (if (android.os.Build.VERSION.SDK_INT >= 26)
-                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
+        val barMask=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+            (if(android.os.Build.VERSION.SDK_INT>=26) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
+        val flags=window.decorView.systemUiVisibility and barMask.inv()
+        window.decorView.systemUiVisibility=if(darkMode) flags else flags or barMask
         render()
-        connectSocket()
-        refreshLibrary()
-        checkAppUpdate(false)
+    }
+
+    private data class FieldDraft(val text:String,val start:Int,val end:Int)
+    private fun visitViews(view:View,visit:(View)->Unit) {
+        visit(view)
+        if(view is ViewGroup) for(i in 0 until view.childCount) visitViews(view.getChildAt(i),visit)
+    }
+    private fun applyAppearance(theme:UiTheme,dark:Boolean) {
+        dismissPanel()
+        if(theme==selectedTheme && dark==darkMode)return
+        val scrollAt=scroll.scrollY
+        val focusTag=currentFocus?.tag
+        val fieldDrafts=mutableMapOf<String,FieldDraft>()
+        val checkDrafts=mutableMapOf<String,Boolean>()
+        visitViews(content) { view ->
+            val key=view.tag as? String
+            if (key!=null) when(view) {
+                is EditText -> fieldDrafts[key]=FieldDraft(view.text.toString(),view.selectionStart,view.selectionEnd)
+                is CompoundButton -> checkDrafts[key]=view.isChecked
+                else -> Unit
+            }
+        }
+        selectedTheme=theme;darkMode=dark
+        themePrefs.edit().putString("theme_name",theme.name).putBoolean("dark",dark).apply()
+        // Do not change AppCompat night mode or recreate the Activity here.
+        buildScreen()
+        visitViews(content) { view ->
+            val key=view.tag as? String
+            if(key!=null) when(view) {
+                is EditText -> fieldDrafts[key]?.let { draft ->
+                    view.setText(draft.text)
+                    if(draft.start>=0 && draft.end>=0) view.setSelection(
+                        draft.start.coerceIn(0,view.length()),draft.end.coerceIn(0,view.length()))
+                }
+                is CheckBox -> checkDrafts[key]?.let { view.isChecked=it }
+                else -> Unit
+            }
+        }
+        val rebuiltScroll=scroll
+        rebuiltScroll.post {
+            if(scroll===rebuiltScroll && !isDestroyed) {
+                if(focusTag!=null) baseScreen.findViewWithTag<View>(focusTag)?.requestFocus()
+                rebuiltScroll.scrollTo(0,scrollAt)
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -355,12 +412,12 @@ class MainActivity : AppCompatActivity() {
         addState(intArrayOf(), round(base, if(outline) lineColor else null))
     }
     private fun label(value: String, size: Int = 16, color: Int = white, bold: Boolean = false) =
-        TextView(this).apply {
+        TextView(widgetContext).apply {
             text = value; textSize = size.toFloat(); setTextColor(color)
             if (bold) setTypeface(typeface, Typeface.BOLD)
             setPadding(dp(3), dp(4), dp(3), dp(4))
         }
-    private fun button(value: String, click: () -> Unit): Button = Button(this).apply {
+    private fun button(value: String, click: () -> Unit): Button = Button(widgetContext).apply {
         text = value; isAllCaps = false; textSize = if (isTv) 16f else 14f
         setTextColor(readableOn(accent)); background = selectable(accent); backgroundTintList = null
         minimumHeight = dp(42); minHeight = dp(42); minWidth = dp(48); isFocusable = true
@@ -397,7 +454,8 @@ class MainActivity : AppCompatActivity() {
         val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         children.forEach { r.addView(it) }; horizontal.addView(r); parent.addView(horizontal)
     }
-    private fun input(hintValue: String, initial: String = "", type: Int = InputType.TYPE_CLASS_TEXT): EditText = EditText(this).apply {
+    private fun input(hintValue: String, initial: String = "", type: Int = InputType.TYPE_CLASS_TEXT): EditText = EditText(widgetContext).apply {
+        tag="input:"+hintValue
         setText(initial); hint = hintValue; inputType = type; setSingleLine(true); textSize = 15f
         setTextColor(white); setHintTextColor(muted); setPadding(dp(10), dp(8), dp(10), dp(8))
         background = round(bg, lineColor, 6); minHeight = dp(44)
@@ -457,6 +515,7 @@ class MainActivity : AppCompatActivity() {
         if (name == "Settings") fetchSettings()
     }
     private fun setStatus(message: String) {
+        serverStatus=message
         status.text = "●"
         status.setTextColor(if(message.contains("online",true) || message.contains("synced",true)) success else if(message.contains("offline",true) || message.contains("disconnected",true) || message.contains("unavailable",true)) danger else muted)
         status.contentDescription = if (ram.isBlank()) message else "$message  •  RAM $ram"
@@ -540,7 +599,7 @@ class MainActivity : AppCompatActivity() {
         if (!::content.isInitialized) return
         syncSettingsToggle()
         content.removeAllViews()
-        taskContainer = null; libraryContainer = null; taskViews.clear()
+        taskContainer = null; libraryContainer = null; youtubeResultView=null;taskViews.clear()
         updateBar=null; updateLabel=null; updateButtonView=null
         val title = menuEntries.firstOrNull { it.first == section }?.second ?: section
         val crumb = label("Home / " + title, 14, muted).apply { setPadding(dp(2),dp(3),dp(2),dp(11)) }
@@ -600,7 +659,7 @@ class MainActivity : AppCompatActivity() {
         h.addView(iconButton("⌕","Search library",muted) { search() })
         h.addView(iconButton("↻","Refresh library",accent) { refreshLibrary() })
         if (loading) {
-            val p=ProgressBar(this).apply { isIndeterminate=true }
+            val p=ProgressBar(widgetContext).apply { isIndeterminate=true }
             target.addView(p,LinearLayout.LayoutParams(dp(30),dp(30)).apply { gravity=Gravity.CENTER; topMargin=dp(10) })
         }
         val visible=rootNodes.filter { matches(it) }
@@ -614,7 +673,11 @@ class MainActivity : AppCompatActivity() {
             val next=iconButton("›","Next library page",accent) { if(libraryPage+1<pageCount){libraryPage++;refreshLibraryUi()} }.apply { isEnabled=libraryPage+1<pageCount }
             nav.addView(prev); nav.addView(label((libraryPage+1).toString()+" / "+pageCount,14,muted,true)); nav.addView(next); target.addView(nav)
         }
-        scroll.post { scroll.scrollTo(0,scrollAt); if(previousFocus!=null) target.findViewWithTag<View>(previousFocus)?.requestFocus() }
+        val currentScroll=scroll
+        currentScroll.post { if(scroll===currentScroll && libraryContainer===target) {
+            currentScroll.scrollTo(0,scrollAt)
+            if(previousFocus!=null) target.findViewWithTag<View>(previousFocus)?.requestFocus()
+        } }
     }
     private fun matches(node: DriveNode): Boolean = filter.isBlank() || node.name.contains(filter,true) || node.children.any { matches(it) }
     private fun unlockFolders() {
@@ -759,8 +822,7 @@ class MainActivity : AppCompatActivity() {
                 orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(10),dp(9),dp(10),dp(9))
                 background=selectable(surface,true);isFocusable=true;isClickable=true;contentDescription=theme.name+if(picked) ", selected" else ""
                 setOnClickListener {
-                    themePrefs.edit().putString("theme_name",theme.name).putBoolean("dark",theme.prefersDark).apply()
-                    dismissPanel();recreate()
+                    applyAppearance(theme,theme.prefersDark)
                 }
             }
             val sample=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;background=round(color(theme.light),lineColor,6);setPadding(dp(3),dp(3),dp(3),dp(3))}
@@ -803,7 +865,7 @@ class MainActivity : AppCompatActivity() {
         val panel=card()
         sectionHeader(panel,if(torrent) "∩" else "↗", if(torrent) "Torrent Downloader" else "Direct URL Downloader", if(torrent) info else accent)
         val link = input(if (torrent) "Paste Magnet Link" else "http://example.com/video.mp4", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        val extract = CheckBox(this).apply { text = "Extract ZIP after download"; setTextColor(white); isChecked = false }
+        val extract = CheckBox(widgetContext).apply { tag="extract-zip";text = "Extract ZIP after download"; setTextColor(white); isChecked = false }
         inputRow(panel,link,"↓",if(torrent)info else accent) {
             val url = link.text.toString().trim()
             val valid = if (torrent) url.startsWith("magnet:", true) || webUrl(url) && Uri.parse(url).path.orEmpty().lowercase().endsWith(".torrent") else webUrl(url)
@@ -815,13 +877,14 @@ class MainActivity : AppCompatActivity() {
         if (!torrent) panel.addView(extract)
         parent.addView(panel)
     }
+    private var generatedDriveLink=""
     private fun renderDriveForm(parent: LinearLayout) {
         val panel=card()
         sectionHeader(panel,"G","Google Drive Link Generator",success)
         val link=input("Paste Drive Share URL",type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        val result=label("",13,muted).apply { visibility=View.GONE;setTextIsSelectable(true) }
+        val result=label(generatedDriveLink,13,muted).apply { visibility=if(generatedDriveLink.isBlank()) View.GONE else View.VISIBLE;setTextIsSelectable(true) }
         val copyBtn=button("Copy") { if(result.text.isNotBlank()) copy(result.text.toString()) }.apply {
-            visibility=View.GONE;setTextColor(accent);background=selectable(bg,true)
+            visibility=if(generatedDriveLink.isBlank()) View.GONE else View.VISIBLE;setTextColor(accent);background=selectable(bg,true)
         }
         inputRow(panel,link,"↻",success) {
             val u=runCatching{ Uri.parse(link.text.toString().trim()) }.getOrNull()
@@ -831,44 +894,71 @@ class MainActivity : AppCompatActivity() {
                 if(d>=0 && d+1<seg.size) seg[d+1] else u?.getQueryParameter("id")
             } else null
             if(id.isNullOrBlank() || !id.matches(Regex("[A-Za-z0-9_-]+"))) {
-                toast("Invalid Google Drive Link");result.visibility=View.GONE;copyBtn.visibility=View.GONE
+                toast("Invalid Google Drive Link");generatedDriveLink="";result.text="";result.visibility=View.GONE;copyBtn.visibility=View.GONE
             } else {
-                result.text="https://drive.google.com/uc?export=download&id="+Uri.encode(id)
+                generatedDriveLink="https://drive.google.com/uc?export=download&id="+Uri.encode(id)
+                result.text=generatedDriveLink
                 result.visibility=View.VISIBLE;copyBtn.visibility=View.VISIBLE
             }
         }
         panel.addView(result);panel.addView(copyBtn)
         parent.addView(panel)
     }
+    private var youtubeResult:JSONObject?=null
+    private var youtubeResultUrl=""
+    private var youtubeLoading=false
+    private var youtubeError:String?=null
+    private var youtubeGeneration=0
+    private var youtubeResultView:LinearLayout?=null
     private fun renderYouTube() {
         val panel=card()
         sectionHeader(panel,"▶","YouTube Downloader",danger)
-        val field = input("Paste YouTube URL", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val field = input("Paste YouTube URL", youtubeResultUrl, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val result = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        youtubeResultView=result
         inputRow(panel,field,"⌕",danger) {
             val url = field.text.toString().trim()
             if (!webUrl(url)) { toast("Enter a valid URL"); return@inputRow }
-            result.removeAllViews();result.addView(label("Fetching video formats…",14,muted))
+            val generation=++youtubeGeneration
+            youtubeResultUrl=url;youtubeResult=null;youtubeError=null;youtubeLoading=true
+            renderYouTubeResult()
             work({ BoltApi.obj("/youtube/fetch_info",BoltApi.json("url" to url)) }, { data ->
-                result.removeAllViews()
-                val formats=(data.optJSONArray("formats") ?: JSONArray()).objects()
-                result.addView(label(data.optString("title","Video"),16,white,true))
-                result.addView(label("Duration: "+data.optString("duration","—"),13,muted))
-                result.addView(label("AVAILABLE FORMATS",12,muted,true))
-                for(f in formats) {
-                    val b=button(f.optString("res")+"   "+f.optString("size")+"    ↓") {
-                        confirm("Download this format?",f.optString("res")) {
-                            action("/youtube/download_and_upload", BoltApi.json("url" to url, "resolution" to f.optString("res"))) { navigate("Tasks") }
-                        }
-                    }.apply { setTextColor(white);background=selectable(bg,true);layoutParams=LinearLayout.LayoutParams(-1,dp(44)).apply{bottomMargin=dp(4)} }
-                    result.addView(b)
+                if(generation==youtubeGeneration) {
+                    youtubeResult=data;youtubeLoading=false
+                    renderYouTubeResult()
                 }
-                if(formats.isEmpty())result.addView(label("No formats available",14,muted))
-            }, { err -> result.removeAllViews();result.addView(label(err.message?:"Fetch failed",14,danger)) })
+            }, { err ->
+                if(generation==youtubeGeneration) {
+                    youtubeError=err.message?:"Fetch failed";youtubeLoading=false
+                    renderYouTubeResult()
+                }
+            })
         }
         panel.addView(result)
         panel.addView(label("Use only for videos you are authorized to download.",12,muted))
         content.addView(panel)
+        renderYouTubeResult()
+    }
+    private fun renderYouTubeResult() {
+        val result=youtubeResultView ?: return
+        result.removeAllViews()
+        if(youtubeLoading){result.addView(label("Fetching video formats…",14,muted));return}
+        youtubeError?.let {result.addView(label(it,14,danger));return}
+        val data=youtubeResult ?: return
+        val url=youtubeResultUrl
+        val formats=(data.optJSONArray("formats") ?: JSONArray()).objects()
+        result.addView(label(data.optString("title","Video"),16,white,true))
+        result.addView(label("Duration: "+data.optString("duration","—"),13,muted))
+        result.addView(label("AVAILABLE FORMATS",12,muted,true))
+        for(f in formats) {
+            val b=button(f.optString("res")+"   "+f.optString("size")+"    ↓") {
+                confirm("Download this format?",f.optString("res")) {
+                    action("/youtube/download_and_upload", BoltApi.json("url" to url, "resolution" to f.optString("res"))) { navigate("Tasks") }
+                }
+            }.apply { setTextColor(white);background=selectable(bg,true);layoutParams=LinearLayout.LayoutParams(-1,dp(44)).apply{bottomMargin=dp(4)} }
+            result.addView(b)
+        }
+        if(formats.isEmpty())result.addView(label("No formats available",14,muted))
     }
 
     private fun receiveTask(data: JSONObject) {
@@ -915,7 +1005,7 @@ class MainActivity : AppCompatActivity() {
             val name=label("",15,white,true);val detail=label("",12,muted)
             val phase=data.optString("phase","working")
             c.addView(name);c.addView(detail)
-            val p=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+            val p=ProgressBar(widgetContext,null,android.R.attr.progressBarStyleHorizontal).apply {
                 max=100;progressTintList=android.content.res.ColorStateList.valueOf(accent)
                 progressBackgroundTintList=android.content.res.ColorStateList.valueOf(lineColor)
             }
@@ -929,7 +1019,11 @@ class MainActivity : AppCompatActivity() {
             if(phase.startsWith("select_")) row(c,iconButton("×","Cancel task",danger) { confirm("Cancel task?",data.optString("filename")) { if(emit("cancel_download",BoltApi.json("download_id" to id))){tasks.remove(id);refreshTaskUi()} } })
             target.addView(c)
         }
-        scroll.post { scroll.scrollTo(0,oldScroll);if(oldFocus!=null) target.findViewWithTag<View>(oldFocus)?.requestFocus() }
+        val currentScroll=scroll
+        currentScroll.post { if(scroll===currentScroll && taskContainer===target) {
+            currentScroll.scrollTo(0,oldScroll)
+            if(oldFocus!=null) target.findViewWithTag<View>(oldFocus)?.requestFocus()
+        } }
     }
     private fun showSelection(data: JSONObject) {
         val id=data.optString("download_id")
@@ -944,7 +1038,7 @@ class MainActivity : AppCompatActivity() {
             val c=card()
             c.addView(label("DOWNLOAD DETAILS",12,accent,true))
             val name=input("Filename",data.optString("filename"))
-            val extract=CheckBox(this).apply {text="Extract ZIP";setTextColor(white);isChecked=data.optBoolean("default_extract_zip");buttonTintList=android.content.res.ColorStateList.valueOf(accent)}
+            val extract=CheckBox(widgetContext).apply {text="Extract ZIP";setTextColor(white);isChecked=data.optBoolean("default_extract_zip");buttonTintList=android.content.res.ColorStateList.valueOf(accent)}
             c.addView(name);c.addView(extract);body.addView(c)
             screenActions(wrap,"Later","Download") {
                 submitted=emit("confirm_direct_download",BoltApi.json("download_id" to id,"custom_filename" to name.text.toString(),"extract_zip" to extract.isChecked))
@@ -1011,7 +1105,7 @@ class MainActivity : AppCompatActivity() {
                 item.contentDescription=audioSource+", "+lang+", "+detail
             } else names.addView(label(detail,12,muted))
             item.addView(names,LinearLayout.LayoutParams(0,-2,1f))
-            val box=CheckBox(this).apply {
+            val box=CheckBox(widgetContext).apply {
                 isChecked=true;buttonTintList=android.content.res.ColorStateList.valueOf(accent)
                 setOnCheckedChangeListener {_,value->checked[i]=value;refreshSummary()}
             }
@@ -1087,7 +1181,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{bottomMargin=dp(4)}
         }
         card.addView(updateButtonView!!)
-        updateBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+        updateBar=ProgressBar(widgetContext,null,android.R.attr.progressBarStyleHorizontal).apply {
             max=100; progressTintList=android.content.res.ColorStateList.valueOf(accent)
             indeterminateTintList=android.content.res.ColorStateList.valueOf(accent)
             progressBackgroundTintList=android.content.res.ColorStateList.valueOf(lineColor)
@@ -1187,13 +1281,14 @@ class MainActivity : AppCompatActivity() {
         val appearance=card()
         settingHeader(appearance,"◉","Appearance")
         appearance.addView(button("Theme  •  "+selectedTheme.name+"    ›") { chooseTheme() }.apply {
+            tag="theme-picker"
             setTextColor(white);background=selectable(surface,true);gravity=Gravity.CENTER_VERTICAL or Gravity.START
             layoutParams=LinearLayout.LayoutParams(-1,dp(52)).apply {topMargin=dp(8);bottomMargin=dp(4)}
         })
         content.addView(appearance)
         val extraction=card()
         val extractionHelp=settingHeader(extraction,"⇩","Extraction Settings","Convert incompatible audio formats during extraction.")
-        val extract=Switch(this).apply {
+        val extract=Switch(widgetContext).apply {
             text="Convert AC3/DTS/TrueHD to M4A";setTextColor(white);isChecked=themePrefs.getBoolean("convert_audio",false)
             setOnCheckedChangeListener { _,checked -> themePrefs.edit().putBoolean("convert_audio",checked).apply() }
         }
@@ -1203,7 +1298,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(extraction)
         val playback=card()
         val playbackHelp=settingHeader(playback,"▶","Playback Settings","When disabled, videos resume from the last closed position.")
-        val start=Switch(this).apply {
+        val start=Switch(widgetContext).apply {
             text="Always Start Videos From Beginning";setTextColor(white);isChecked=themePrefs.getBoolean("start_beginning",false)
             setOnCheckedChangeListener { _,checked -> themePrefs.edit().putBoolean("start_beginning",checked).apply() }
         }
