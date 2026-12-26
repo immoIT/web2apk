@@ -95,19 +95,43 @@ internal class NativeUpdate(private val context: Context) {
             require(actual.equals(digest.removePrefix("sha256:"),true)) { "APK checksum mismatch" }
         }
         val pm=context.packageManager
-        val flags=if(Build.VERSION.SDK_INT>=28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-        val archive=pm.getPackageArchiveInfo(apk.absolutePath,flags) ?: error("Invalid Android package")
-        val current=pm.getPackageInfo(context.packageName,flags)
+        val archive=pm.getPackageArchiveInfo(apk.absolutePath,0) ?: error("Invalid Android package")
+        val current=pm.getPackageInfo(context.packageName,0)
         require(archive.packageName==context.packageName && archive.versionName==v) { "Unexpected update package or version" }
         val archiveCode=if(Build.VERSION.SDK_INT>=28)archive.longVersionCode else archive.versionCode.toLong()
         val currentCode=if(Build.VERSION.SDK_INT>=28)current.longVersionCode else current.versionCode.toLong()
         require(archiveCode>currentCode) { "Update is not newer than installed app" }
-        fun signers(info:android.content.pm.PackageInfo):Set<String> {
-            val certs=if(Build.VERSION.SDK_INT>=28)info.signingInfo?.apkContentsSigners else info.signatures
-            return certs.orEmpty().map { it.toCharsString() }.toSet()
+
+        // Some Android builds do not populate signingInfo for an archive.
+        // Use legacy GET_SIGNATURES only when the modern current signer set is unavailable.
+        // Never fall back after a real mismatch, and never bypass the pinned certificate.
+        fun certHashes(info:android.content.pm.PackageInfo?,modern:Boolean):Set<String> {
+            val certs=if(modern && Build.VERSION.SDK_INT>=28) info?.signingInfo?.apkContentsSigners else info?.signatures
+            return certs.orEmpty().map { signature ->
+                UpdateSigning.sha256(signature.toByteArray())
+            }.toSet()
         }
-        val installed=signers(current)
-        require(installed.isNotEmpty() && installed==signers(archive)) { "Update signing key differs. Install the new APK manually after backing up settings." }
+        fun getSigners(fetch:(Int)->android.content.pm.PackageInfo?):Set<String> {
+            val modern=if(Build.VERSION.SDK_INT>=28) runCatching {
+                certHashes(fetch(PackageManager.GET_SIGNING_CERTIFICATES),true)
+            }.getOrDefault(emptySet()) else emptySet()
+            return if(modern.isNotEmpty()) modern else runCatching {
+                certHashes(fetch(PackageManager.GET_SIGNATURES),false)
+            }.getOrDefault(emptySet())
+        }
+        val installed=getSigners { flags -> pm.getPackageInfo(context.packageName,flags) }
+        val downloaded=getSigners { flags -> pm.getPackageArchiveInfo(apk.absolutePath,flags) }
+        val result=UpdateSigning.validate(installed,downloaded)
+        if(result!=UpdateSigning.Result.MATCH) {
+            android.util.Log.w("BoltNative","APK update certificate validation: "+result.name)
+            error(when(result) {
+                UpdateSigning.Result.INSTALLED_UNAVAILABLE -> "Cannot read installed app signing certificate. Try the official APK manually without uninstalling."
+                UpdateSigning.Result.ARCHIVE_UNAVAILABLE -> "Cannot read downloaded APK signing certificate. Try installing the official APK manually without uninstalling."
+                UpdateSigning.Result.INSTALLED_UNTRUSTED -> "Installed app is not signed with the official release key. Back up settings before switching to the official APK."
+                UpdateSigning.Result.ARCHIVE_UNTRUSTED -> "Downloaded APK is not signed with the official release key. Update blocked."
+                UpdateSigning.Result.MATCH -> "Unexpected verification error"
+            })
+        }
         return apk
     }
 }
