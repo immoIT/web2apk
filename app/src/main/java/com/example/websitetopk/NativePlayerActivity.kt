@@ -103,6 +103,8 @@ class NativePlayerActivity : AppCompatActivity() {
     private var playWhenReady = true
     private var loadedOptions = false
     private val prefs by lazy { getSharedPreferences("bolt_resume", MODE_PRIVATE) }
+    // Track selection is independent of the saved playback position. An empty ID means Off.
+    private val subtitlePrefs by lazy { getSharedPreferences("bolt_subtitle_selection", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -401,6 +403,13 @@ class NativePlayerActivity : AppCompatActivity() {
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     audioTracks = a; subtitles = s; loadedOptions = true
+                    // Restore by stable Drive ID only after the current video's tracks arrive.
+                    // Never substitute the first track when the preference is Off/unavailable.
+                    val restored = PlaybackLogic.restoredSubtitleIndex(
+                        subtitlePrefs.getString(id, null),
+                        subtitles.map { it.optString("id") }
+                    )
+                    if (restored >= 0) selectSubtitle(subtitles[restored], rememberSelection = false)
                 }
             }
         }
@@ -503,16 +512,22 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun selectSubtitle(next: JSONObject?) {
+    private fun selectSubtitle(next: JSONObject?, rememberSelection: Boolean = true) {
+        val subId=next?.optString("id").orEmpty()
+        if (next!=null && subId.isBlank()) {
+            Toast.makeText(this,"Invalid subtitle track",Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Persist the user's intention immediately, even if loading has not completed
+        // when the player is closed. Failed automatic loads retain the same preference.
+        if (rememberSelection) subtitlePrefs.edit().putString(id, subId).apply()
         subtitleLoad?.cancel(true)
         val generation=++subtitleGeneration
         subtitle=null;subtitleIndex=null;subtitleOffsetUs=0L
         clearRenderedSubtitles();refreshSubtitleUi()
         if(next==null)return
-        val subId=next.optString("id")
         val name=next.optString("name")
-        if (subId.isBlank()) {Toast.makeText(this,"Invalid subtitle track",Toast.LENGTH_SHORT).show();return}
-        Toast.makeText(this,"Loading subtitles…",Toast.LENGTH_SHORT).show()
+        if(rememberSelection) Toast.makeText(this,"Loading subtitles…",Toast.LENGTH_SHORT).show()
         subtitleLoad=executor.submit {
             val result=runCatching {
                 val bytes=BoltApi.subtitleBytes(subId)

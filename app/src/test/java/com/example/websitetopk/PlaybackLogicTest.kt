@@ -13,6 +13,23 @@ class PlaybackLogicTest {
         assertEquals(22_000L,PlaybackLogic.initialPosition(true,90_000L,22_000L))
         assertEquals(0L,PlaybackLogic.initialPosition(false,90_000L,0L))
     }
+    @Test fun subtitleRestoresStableIdAfterResumeAndListReorder() {
+        val savedTrackId="english-drive-id"
+        assertEquals(87_000L,PlaybackLogic.initialPosition(false,87_000L))
+        assertEquals(1,PlaybackLogic.restoredSubtitleIndex(savedTrackId,listOf("hindi-drive-id",savedTrackId)))
+        assertEquals(0,PlaybackLogic.restoredSubtitleIndex(savedTrackId,listOf(savedTrackId,"hindi-drive-id")))
+        // Starting the video at zero does not silently change its selected track.
+        assertEquals(0L,PlaybackLogic.initialPosition(true,87_000L))
+        assertEquals(1,PlaybackLogic.restoredSubtitleIndex(savedTrackId,listOf("hindi-drive-id",savedTrackId)))
+    }
+    @Test fun subtitlesOffAndUnavailableTracksNeverSelectAnUnrelatedTrack() {
+        val tracks=listOf("english","hindi")
+        assertEquals(-1,PlaybackLogic.restoredSubtitleIndex(null,tracks))
+        assertEquals(-1,PlaybackLogic.restoredSubtitleIndex("",tracks))
+        assertEquals(-1,PlaybackLogic.restoredSubtitleIndex("removed",tracks))
+        assertEquals(-1,PlaybackLogic.restoredSubtitleIndex("english",emptyList()))
+        assertEquals(-1,PlaybackLogic.restoredSubtitleIndex("",listOf("","english")))
+    }
     @Test fun volumeClampsAndBoostIsLogarithmic() {
         assertEquals(0f,PlaybackLogic.playerVolume(-10),0.0001f)
         assertEquals(.5f,PlaybackLogic.playerVolume(50),0.0001f)

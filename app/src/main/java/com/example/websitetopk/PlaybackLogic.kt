@@ -20,6 +20,9 @@ internal object PlaybackLogic {
     const val MAX_VOLUME = 300
     fun initialPosition(startBeginning: Boolean, savedPosition: Long, restoredPosition: Long? = null): Long =
         (restoredPosition ?: if (startBeginning) 0L else savedPosition).coerceAtLeast(0L)
+    /** Match the same track after a reopen, even if the server reordered its subtitle list. */
+    fun restoredSubtitleIndex(savedTrackId: String?, availableTrackIds: List<String>): Int =
+        if (savedTrackId.isNullOrBlank()) -1 else availableTrackIds.indexOf(savedTrackId)
     fun gainMillibels(percent: Int): Int =
         if (percent <= NORMAL_VOLUME) 0 else (2000.0 * log10(percent.coerceAtMost(MAX_VOLUME) / 100.0)).roundToInt()
     fun playerVolume(percent: Int): Float = percent.coerceIn(0, NORMAL_VOLUME) / 100f
