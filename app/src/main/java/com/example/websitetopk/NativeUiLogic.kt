@@ -13,6 +13,27 @@ internal object NativeUiLogic {
     fun applyPauseAck(localAck: Boolean, currentlyPaused: Boolean): Boolean =
         !localAck || currentlyPaused
 
+    // Only expose formats the server advertised. Older servers keep text extraction unchanged.
+    fun vobSubFormats(codec:String,advertised:List<String>):List<String> {
+        if(codec.trim().uppercase(java.util.Locale.ROOT) !in setOf("DVD_SUBTITLE","VOBSUB","S_VOBSUB"))return emptyList()
+        return listOf("vobsub","srt_ocr").filter{it in advertised}
+    }
+    fun vobSubFormatLabel(format:String):String=when(format){
+        "vobsub"->"IDX + SUB"
+        "srt_ocr"->"SRT (OCR)"
+        else->"Unsupported"
+    }
+    /** Find one unambiguous IDX/SUB pair among siblings only. */
+    fun vobSubPairIndices(names:List<String>,selected:Int):Pair<Int,Int>?{
+        val name=names.getOrNull(selected)?:return null
+        val ext=name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+        if(ext !in setOf("idx","sub"))return null
+        val stem=name.substringBeforeLast('.')
+        val idx=names.indices.filter{names[it].substringBeforeLast('.').equals(stem,true)&&names[it].substringAfterLast('.', "").equals("idx",true)}
+        val sub=names.indices.filter{names[it].substringBeforeLast('.').equals(stem,true)&&names[it].substringAfterLast('.', "").equals("sub",true)}
+        return if(idx.size==1&&sub.size==1)idx.single() to sub.single() else null
+    }
+
     private val humanSize = Regex("(?i)^([0-9]+(?:[.,][0-9]+)?)\\s*(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB|PB|PIB)$")
     private fun sizeLabel(raw: Any?, allowZero: Boolean): String? {
         val number = when (raw) {
@@ -41,3 +62,4 @@ internal object NativeUiLogic {
         return "File size: $size" + (done?.let { "  •  Transferred: $it" } ?: "")
     }
 }
+
