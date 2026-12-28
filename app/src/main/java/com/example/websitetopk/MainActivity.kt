@@ -569,7 +569,10 @@ class MainActivity : AppCompatActivity() {
                 val d = args.firstOrNull() as? JSONObject ?: return@on
                 runOnUiThread {
                     val taskId = d.optString("download_id")
-                    tasks.remove(taskId); asked.remove(taskId); pendingPauseAcks.remove(taskId); toast("Task complete")
+                    tasks.remove(taskId); asked.remove(taskId); pendingPauseAcks.remove(taskId)
+                    val warning=d.optString("warning").trim().take(240)
+                    if(warning.isBlank())toast("Task complete")
+                    else Toast.makeText(this@MainActivity,warning,Toast.LENGTH_LONG).show()
                     refreshTaskUi()
                     if (section == "Library" || section == "Dashboard") refreshLibrary()
                 }
