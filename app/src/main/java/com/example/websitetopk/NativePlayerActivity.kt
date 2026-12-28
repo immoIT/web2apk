@@ -84,7 +84,12 @@ class NativePlayerActivity : AppCompatActivity() {
     private var subtitleLoad: Future<*>? = null
     private val subtitleExecutor = Executors.newSingleThreadExecutor()
     private lateinit var externalStore: ExternalSubtitleStore
-    private var externalTrack: JSONObject? = null
+    private var externalTracks=emptyList<JSONObject>()
+    private val uploadedThisSession=linkedMapOf<String,JSONObject>()
+    private val uploadedLocalToDrive=mutableMapOf<String,JSONObject>()
+    private val uploadExecutor=Executors.newSingleThreadExecutor()
+    private val uploadingTracks=mutableSetOf<String>()
+    private var subtitleMenuOpen=false
     private val subtitleSyncPrefs by lazy {getSharedPreferences("bolt_subtitle_sync",MODE_PRIVATE)}
     private val externalMetaPrefs by lazy {getSharedPreferences("bolt_external_subtitle",MODE_PRIVATE)}
     private val externalMetaKey get()=ExternalSubtitleSource.digest(id.toByteArray(Charsets.UTF_8))
@@ -126,8 +131,12 @@ class NativePlayerActivity : AppCompatActivity() {
         externalStore=ExternalSubtitleStore(this,id)
         val savedExternalId=externalMetaPrefs.getString("$externalMetaKey.id",null)
         val savedExternalName=externalMetaPrefs.getString("$externalMetaKey.name",null)
-        if(!savedExternalId.isNullOrBlank()&&!savedExternalName.isNullOrBlank())
-            externalTrack=externalJson(savedExternalId,savedExternalName)
+        externalTracks=runCatching{org.json.JSONArray(externalMetaPrefs.getString("$externalMetaKey.tracks","[]")).objects()}
+            .getOrDefault(emptyList()).filter{it.optString("id").startsWith("external:")}
+        // Migrate the v1.7.8 locally imported track rather than losing it on upgrade.
+        if(!savedExternalId.isNullOrBlank()&&!savedExternalName.isNullOrBlank()&&externalTracks.none{it.optString("id")==savedExternalId})
+            externalTracks=externalTracks+externalJson(savedExternalId,savedExternalName)
+        saveExternalTracks()
         val startBeginning = getSharedPreferences("bolt_ui", MODE_PRIVATE).getBoolean("start_beginning", false)
         resumeMs = PlaybackLogic.initialPosition(startBeginning, prefs.getLong(id, 0L), savedInstanceState?.getLong("resume_ms"))
         playWhenReady = savedInstanceState?.getBoolean("play_when_ready", true) ?: true
@@ -217,8 +226,8 @@ class NativePlayerActivity : AppCompatActivity() {
         setContentView(root)
         playerView.requestFocus()
         playerView.showController()
-        if(externalTrack?.optString("id")==subtitlePrefs.getString(id,null)&&externalTrack!=null)
-            selectSubtitle(externalTrack,rememberSelection=false)
+        externalTracks.firstOrNull{it.optString("id")==subtitlePrefs.getString(id,null)}
+            ?.let{selectSubtitle(it,rememberSelection=false)}
         fetchOptions()
     }
 
@@ -273,6 +282,12 @@ class NativePlayerActivity : AppCompatActivity() {
                 "back"->{path(15f,5f,8f,12f,15f,19f)}
                 "audio"->{path(3f,9f,7f,9f,12f,5f,12f,19f,7f,15f,3f,15f,3f,9f);canvas.drawArc(RectF(10f,7f,20f,17f),-50f,100f,false,paint);canvas.drawArc(RectF(7f,3f,24f,21f),-47f,94f,false,paint)}
                 "subtitles"->{canvas.drawRoundRect(RectF(2f,5f,22f,19f),2f,2f,paint);line(6f,11f,10f,11f);line(14f,11f,18f,11f);line(6f,15f,18f,15f)}
+                "upload"->{path(5f,10f,12f,3f,19f,10f);line(12f,3f,12f,16f);path(4f,16f,4f,21f,20f,21f,20f,16f)}
+                "link"->{canvas.drawRoundRect(RectF(3f,9f,12f,16f),3f,3f,paint);canvas.drawRoundRect(RectF(12f,9f,21f,16f),3f,3f,paint);line(9f,12.5f,15f,12.5f)}
+                "minus"->{line(5f,12f,19f,12f)}
+                "plus"->{line(5f,12f,19f,12f);line(12f,5f,12f,19f)}
+                "textsize"->{path(3f,7f,3f,4f,17f,4f,17f,7f);line(10f,4f,10f,20f);line(6f,20f,14f,20f);path(15f,20f,19f,11f,23f,20f);line(16.5f,17f,21.5f,17f)}
+                "cloud"->{canvas.drawArc(RectF(2f,6f,19f,20f),190f,180f,false,paint);canvas.drawArc(RectF(14f,10f,23f,20f),260f,180f,false,paint);line(5f,20f,19f,20f);path(8f,13f,12f,9f,16f,13f);line(12f,9f,12f,18f)}
                 "fit"->{path(3f,9f,3f,3f,9f,3f);path(15f,3f,21f,3f,21f,9f);path(3f,15f,3f,21f,9f,21f);path(15f,21f,21f,21f,21f,15f);canvas.drawRect(7f,8f,17f,16f,paint)}
                 "fill"->{canvas.drawRect(3f,4f,21f,20f,paint);path(7f,9f,7f,7f,9f,7f);path(15f,7f,17f,7f,17f,9f);path(7f,15f,7f,17f,9f,17f);path(15f,17f,17f,17f,17f,15f)}
                 "zoom"->{canvas.drawCircle(10f,10f,6f,paint);line(14.5f,14.5f,21f,21f);line(7f,10f,13f,10f);line(10f,7f,10f,13f)}
@@ -287,11 +302,11 @@ class NativePlayerActivity : AppCompatActivity() {
     }
     private fun closeOptions() {
         val old=optionPanel ?: return
-        root.removeView(old);optionPanel=null
+        root.removeView(old);optionPanel=null;subtitleMenuOpen=false
         volumeSlider=null;volumeValue=null
         playerView.requestFocus();playerView.showController()
     }
-    private fun optionList(title:String,subtitle:String,labels:List<String>,selected:Int=-1,onChoose:(Int)->Unit) {
+    private fun optionList(title:String,subtitle:String,labels:List<String>,selected:Int=-1,tools:((LinearLayout)->Unit)?=null,onChoose:(Int)->Unit) {
         optionPanel?.let {root.removeView(it)};optionPanel=null
         playerView.hideController()
         val panel=LinearLayout(this).apply {
@@ -305,16 +320,17 @@ class NativePlayerActivity : AppCompatActivity() {
         header.addView(names,LinearLayout.LayoutParams(0,-2,1f))
         header.addView(icon("close","Close options"){closeOptions()},LinearLayout.LayoutParams(dp(44),dp(44)))
         panel.addView(header)
+        tools?.invoke(panel)
         val rows=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(0,dp(12),0,0)}
         labels.forEachIndexed {index,value->
             val item=LinearLayout(this).apply{
-                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(13),dp(10),dp(13),dp(10))
+                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(13),dp(10),dp(13),dp(10));minimumHeight=dp(58)
                 background=focusBackground();isFocusable=true;isClickable=true;contentDescription=value+if(index==selected)", selected" else ""
                 setOnClickListener{closeOptions();onChoose(index)}
             }
             item.addView(TextView(this).apply {text=value;textSize=15f;setTextColor(Color.WHITE);maxLines=3},LinearLayout.LayoutParams(0,-2,1f))
             item.addView(TextView(this).apply {text=if(index==selected)"✓" else "›";textSize=22f;setTextColor(if(index==selected)Color.rgb(83,171,255) else Color.LTGRAY)})
-            rows.addView(item,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8);height=dp(58)})
+            rows.addView(item,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8);if(tools==null)height=dp(58)})
         }
         val list=ScrollView(this).apply{addView(rows,FrameLayout.LayoutParams(-1,-2))}
         panel.addView(list,LinearLayout.LayoutParams(-1,0,1f))
@@ -421,7 +437,7 @@ class NativePlayerActivity : AppCompatActivity() {
             val s = runCatching { BoltApi.arr("/get_subs/" + Uri.encode(id)).objects() }.getOrDefault(emptyList())
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
-                    audioTracks = a; subtitles = s; loadedOptions = true
+                    audioTracks = a; subtitles = mergeDriveTracks(s); loadedOptions = true
                     // Restore by stable Drive ID only after the current video's tracks arrive.
                     // Never substitute the first track when the preference is Off/unavailable.
                     val restored = PlaybackLogic.restoredSubtitleIndex(
@@ -429,6 +445,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         subtitles.map { it.optString("id") }
                     )
                     if (subtitleGeneration==0 && restored >= 0) selectSubtitle(subtitles[restored], rememberSelection = false)
+                    if(subtitleMenuOpen)chooseSubtitles()
                 }
             }
         }
@@ -478,35 +495,102 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
     private fun externalJson(trackId:String,name:String)=JSONObject().put("id",trackId).put("name",name).put("source","external")
-    private fun chooseSubtitles() {
-        val tracks=subtitles+listOfNotNull(externalTrack)
-        val labels = listOf("Off") + tracks.map { it.optString("name").let {name->if(it.optString("source")=="external")"$name  •  Local" else name} } +
-            listOf("Upload subtitle file","Paste subtitle link","Sync  •  ${formatOffset()}", "Text size  •  ${subtitleSizePercent}%")
-        val selected=if(subtitle==null)0 else tracks.indexOfFirst{it.optString("id")==subtitle?.optString("id")}+1
-        optionList("Subtitles",if(loadedOptions)"Select a track, import a file or adjust sync" else "Drive tracks loading; external import available",labels,selected){which->
-            when(which){
-                0->selectSubtitle(null)
-                in 1..tracks.size->selectSubtitle(tracks[which-1])
-                tracks.size+1->pickSubtitleFile()
-                tracks.size+2->pasteSubtitleLink()
-                tracks.size+3->chooseSubtitleSync()
-                else->chooseSubtitleSize()
+    private fun saveExternalTracks(){
+        val array=org.json.JSONArray()
+        externalTracks.forEach{array.put(it)}
+        externalMetaPrefs.edit().putString("$externalMetaKey.tracks",array.toString())
+            .remove("$externalMetaKey.id").remove("$externalMetaKey.name").apply()
+    }
+    private fun mergeDriveTracks(fresh:List<JSONObject>):List<JSONObject> =
+        (fresh+uploadedThisSession.values).filter{it.optString("id").isNotBlank()}.distinctBy{it.optString("id")}
+    private fun refreshDriveTracks(){
+        executor.execute{
+            val list=runCatching{BoltApi.arr("/get_subs/"+Uri.encode(id)).objects()}.getOrNull()
+            runOnUiThread{
+                if(!isFinishing&&!isDestroyed&&list!=null){
+                    subtitles=mergeDriveTracks(list)
+                    if(subtitleMenuOpen)chooseSubtitles()
+                }
             }
         }
+    }
+    private fun chooseSubtitles() {
+        val tracks=(subtitles+externalTracks).distinctBy{it.optString("id")}
+        val labels=listOf("Off")+tracks.map{
+            val name=it.optString("name")
+            if(it.optString("source")=="external")"$name  •  "+if(it.optString("id") in uploadingTracks)"Uploading…" else "On device"
+            else name
+        }
+        val selected=if(subtitle==null)0 else tracks.indexOfFirst{it.optString("id")==subtitle?.optString("id")}+1
+        optionList("Subtitles",if(loadedOptions)"Select a track" else "Loading Drive tracks…",labels,selected,tools={panel->
+            val tools=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER}
+            val offset=TextView(this).apply{text="Sync: "+formatOffset();setTextColor(Color.LTGRAY);textSize=12f;gravity=Gravity.CENTER}
+            fun add(kind:String,description:String,action:()->Unit){
+                val control=icon(kind,description,action)
+                if(android.os.Build.VERSION.SDK_INT>=26)control.tooltipText=description
+                tools.addView(control,LinearLayout.LayoutParams(0,dp(44),1f))
+            }
+            add("upload","Upload subtitle into video Drive folder"){closeOptions();pickSubtitleFile()}
+            add("link","Paste subtitle link"){closeOptions();pasteSubtitleLink()}
+            add("minus","Advance subtitles by 5 seconds"){if(adjustSubtitleSync(-1))offset.text="Sync: "+formatOffset()}
+            add("plus","Delay subtitles by 5 seconds"){if(adjustSubtitleSync(1))offset.text="Sync: "+formatOffset()}
+            add("retry","Reset subtitle sync"){if(adjustSubtitleSync(0))offset.text="Sync: "+formatOffset()}
+            add("textsize","Subtitle text size"){closeOptions();chooseSubtitleSize()}
+            val pending=subtitle?.takeIf{it.optString("source")=="external"&&it.optString("id") !in uploadingTracks}
+            if(pending!=null)add("cloud","Upload selected local subtitle to Drive"){uploadPendingSubtitle(pending)}
+            panel.addView(tools,LinearLayout.LayoutParams(-1,-2))
+            panel.addView(offset,LinearLayout.LayoutParams(-1,dp(24)))
+        }){which->selectSubtitle(if(which==0)null else tracks[which-1])}
+        subtitleMenuOpen=true
     }
     private fun formatOffset():String {
         val seconds=subtitleOffsetUs/1_000_000.0
         return if(subtitleOffsetUs==0L)"0s" else String.format(java.util.Locale.US,"%+.1fs",seconds)
     }
     private fun syncKey(trackId:String)=ExternalSubtitleSource.digest((id+"\u0000"+trackId).toByteArray(Charsets.UTF_8))
-    private fun chooseSubtitleSync(){
+    private fun adjustSubtitleSync(step:Int):Boolean{
         val trackId=subtitle?.optString("id").orEmpty()
-        if(trackId.isBlank()){Toast.makeText(this,"Select subtitles first.",Toast.LENGTH_SHORT).show();chooseSubtitles();return}
-        optionList("Subtitle sync","Current offset: ${formatOffset()}",listOf("−5s  •  Earlier","+5s  •  Later","Reset  •  0s")){which->
-            subtitleOffsetUs=when(which){0->PlaybackLogic.offsetAfterStep(subtitleOffsetUs,-1);1->PlaybackLogic.offsetAfterStep(subtitleOffsetUs,1);else->0L}
-            subtitleSyncPrefs.edit().putLong(syncKey(trackId),subtitleOffsetUs).apply()
-            clearRenderedSubtitles();renderSubtitles()
-            chooseSubtitleSync()
+        if(trackId.isBlank()){Toast.makeText(this,"Select subtitles first.",Toast.LENGTH_SHORT).show();return false}
+        subtitleOffsetUs=if(step==0)0L else PlaybackLogic.offsetAfterStep(subtitleOffsetUs,step)
+        subtitleSyncPrefs.edit().putLong(syncKey(trackId),subtitleOffsetUs).apply()
+        clearRenderedSubtitles();renderSubtitles()
+        return true
+    }
+    private fun uploadPendingSubtitle(track:JSONObject){
+        val localId=track.optString("id")
+        if(localId.isBlank()||!uploadingTracks.add(localId))return
+        Toast.makeText(this,"Uploading subtitle to video folder…",Toast.LENGTH_SHORT).show()
+        if(subtitleMenuOpen)chooseSubtitles()
+        uploadExecutor.execute{
+            val result=runCatching{
+                val stored=externalStore.read(localId)
+                require(stored!=null&&stored.id==localId){"Local subtitle unavailable; import again."}
+                BoltApi.uploadSubtitle(id,stored.name,stored.bytes)
+            }
+            runOnUiThread{
+                if(!isFinishing&&!isDestroyed){
+                    uploadingTracks.remove(localId)
+                    result.onSuccess{drive->
+                        val driveId=drive.optString("id")
+                        uploadedThisSession[driveId]=drive
+                        uploadedLocalToDrive[localId]=drive
+                        subtitles=mergeDriveTracks(subtitles)
+                        externalTracks=externalTracks.filterNot{it.optString("id")==localId}
+                        saveExternalTracks()
+                        val savedKey=syncKey(localId)
+                        subtitleSyncPrefs.edit().putLong(syncKey(driveId),subtitleSyncPrefs.getLong(savedKey,0L)).apply()
+                        // Keep the parsed local cues active, but switch identity to the real Drive track
+                        // so reopen and sync preferences refer to the uploaded file.
+                        if(subtitlePrefs.getString(id,null)==localId)subtitlePrefs.edit().putString(id,driveId).apply()
+                        if(subtitle?.optString("id")==localId){subtitle=drive;refreshSubtitleUi();renderSubtitles()}
+                        Toast.makeText(this,"Subtitle uploaded to the video folder.",Toast.LENGTH_SHORT).show()
+                        refreshDriveTracks()
+                    }.onFailure{
+                        Toast.makeText(this,"Drive upload not confirmed. Subtitle kept on device; select it and tap cloud upload to retry.",Toast.LENGTH_LONG).show()
+                    }
+                    if(subtitleMenuOpen)chooseSubtitles()
+                }
+            }
         }
     }
     private fun pickSubtitleFile(){
@@ -539,7 +623,7 @@ class NativePlayerActivity : AppCompatActivity() {
             setSingleLine(true);setTextIsSelectable(false);setPadding(dp(16),dp(8),dp(16),dp(8))
         }
         val dialog=AlertDialog.Builder(this).setTitle("Subtitle link")
-            .setMessage("Paste a direct HTTPS link to an SRT, VTT, ASS or SSA file.")
+            .setMessage("Paste a direct HTTPS subtitle link. The subtitle will be uploaded to the current video’s Drive folder.")
             .setView(input).setNegativeButton("Cancel",null).setPositiveButton("Load",null).create()
         dialog.setOnShowListener{
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
@@ -570,13 +654,20 @@ class NativePlayerActivity : AppCompatActivity() {
             runOnUiThread{
                 if(!isFinishing&&!isDestroyed&&generation==subtitleGeneration){
                     result.onSuccess{(stored,index)->
-                        externalTrack=externalJson(stored.id,stored.name)
-                        externalMetaPrefs.edit().putString("$externalMetaKey.id",stored.id).putString("$externalMetaKey.name",stored.name).apply()
-                        subtitlePrefs.edit().putString(id,stored.id).apply()
-                        subtitle=externalTrack;subtitleIndex=index
-                        subtitleOffsetUs=subtitleSyncPrefs.getLong(syncKey(stored.id),0L).coerceIn(-PlaybackLogic.MAX_SUBTITLE_OFFSET_US,PlaybackLogic.MAX_SUBTITLE_OFFSET_US)
+                        val confirmed=uploadedLocalToDrive[stored.id]
+                        val added=confirmed?:externalJson(stored.id,stored.name)
+                        if(confirmed==null){
+                            externalTracks=(externalTracks.filterNot{it.optString("id")==stored.id}+added).takeLast(64)
+                            saveExternalTracks()
+                        }
+                        val selectedId=added.optString("id")
+                        subtitlePrefs.edit().putString(id,selectedId).apply()
+                        subtitle=added;subtitleIndex=index
+                        subtitleOffsetUs=subtitleSyncPrefs.getLong(syncKey(selectedId),0L).coerceIn(-PlaybackLogic.MAX_SUBTITLE_OFFSET_US,PlaybackLogic.MAX_SUBTITLE_OFFSET_US)
                         clearRenderedSubtitles();refreshSubtitleUi();renderSubtitles()
-                        Toast.makeText(this,"Subtitle added.",Toast.LENGTH_SHORT).show()
+                        if(confirmed==null)uploadPendingSubtitle(added)
+                        else Toast.makeText(this,"Subtitle already uploaded.",Toast.LENGTH_SHORT).show()
+                        if(subtitleMenuOpen)chooseSubtitles()
                     }.onFailure{
                         Toast.makeText(this,"Could not load subtitle. Check format, direct HTTPS link or 8 MB limit. Previous track kept.",Toast.LENGTH_LONG).show()
                     }
@@ -665,8 +756,9 @@ class NativePlayerActivity : AppCompatActivity() {
             runOnUiThread {
                 if (!isFinishing && !isDestroyed && generation==subtitleGeneration) {
                     result.onSuccess { (index,offset)->
-                        subtitle=next;subtitleIndex=index;subtitleOffsetUs=offset
+                        subtitle=uploadedLocalToDrive[subId]?:next;subtitleIndex=index;subtitleOffsetUs=offset
                         refreshSubtitleUi();renderSubtitles()
+                        if(subtitleMenuOpen)chooseSubtitles()
                     }.onFailure {
                         android.util.Log.w("BoltNative","External subtitle could not be loaded")
                         Toast.makeText(this,"Subtitle unavailable. Video continues without subtitles.",Toast.LENGTH_LONG).show()
@@ -848,6 +940,6 @@ class NativePlayerActivity : AppCompatActivity() {
         oldPlayer?.release()
         super.onStop()
     }
-    override fun onDestroy() { playbackHandler.removeCallbacks(playbackTick);subtitleLoad?.cancel(true);subtitleExecutor.shutdownNow();executor.shutdownNow();super.onDestroy() }
+    override fun onDestroy() { playbackHandler.removeCallbacks(playbackTick);subtitleLoad?.cancel(true);subtitleExecutor.shutdownNow();uploadExecutor.shutdownNow();executor.shutdownNow();super.onDestroy() }
 }
 

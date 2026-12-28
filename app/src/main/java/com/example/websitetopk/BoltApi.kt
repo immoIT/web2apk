@@ -80,6 +80,37 @@ internal object BoltApi {
         } finally {conn.disconnect()}
     }
 
+    /** Upload only the validated subtitle bytes, to the current video's actual Drive parent. */
+    fun uploadSubtitle(videoId:String,filename:String,bytes:ByteArray):JSONObject{
+        require(videoId.isNotBlank()&&bytes.size in 1..ExternalSubtitleSource.MAX_BYTES)
+        val name=ExternalSubtitleSource.uploadName(filename,bytes)
+        val boundary="BoltSubtitle"+java.util.UUID.randomUUID().toString().replace("-","")
+        val mime=when(name.substringAfterLast('.')){"vtt"->"text/vtt";"srt"->"application/x-subrip";else->"text/plain"}
+        val head=("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: $mime\r\n\r\n").toByteArray(Charsets.UTF_8)
+        val tail="\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+        val conn=URL(path("upload_sub_native",videoId)).openConnection() as HttpURLConnection
+        try{
+            conn.requestMethod="POST";conn.doOutput=true;conn.instanceFollowRedirects=false
+            conn.connectTimeout=15_000;conn.readTimeout=90_000;conn.useCaches=false
+            conn.setRequestProperty("Accept","application/json")
+            conn.setRequestProperty("User-Agent","BoltDownloaderAndroid/1.7")
+            conn.setRequestProperty("Content-Type","multipart/form-data; boundary=$boundary")
+            conn.setFixedLengthStreamingMode(head.size.toLong()+bytes.size+tail.size)
+            conn.outputStream.use{out->out.write(head);out.write(bytes);out.write(tail)}
+            val status=conn.responseCode
+            check(status in 200..299){"Subtitle upload failed (HTTP $status)."}
+            val result=conn.inputStream.use{input->
+                val output=java.io.ByteArrayOutputStream()
+                val buf=ByteArray(4096)
+                while(true){val n=input.read(buf);if(n<0)break;check(output.size()+n<=256*1024){"Invalid upload response."};output.write(buf,0,n)}
+                JSONObject(output.toString("UTF-8"))
+            }
+            val fileId=result.optString("file_id")
+            check(result.optBoolean("success",false)&&fileId.isNotBlank()&&fileId!="null"){"Server did not confirm Drive upload."}
+            return JSONObject().put("id",fileId).put("name",result.optString("name",name).ifBlank{name})
+        }finally{conn.disconnect()}
+    }
+
     fun stream(id: String) = path("stream_drive", id)
     fun download(id: String) = path("download_drive", id)
 }
@@ -139,3 +170,4 @@ internal fun audioLanguageLabel(track: JSONObject): String {
     else code
     return normalized + if (suffix.isBlank()) "" else " " + suffix.trim('_')
 }
+

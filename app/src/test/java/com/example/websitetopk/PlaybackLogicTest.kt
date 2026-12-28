@@ -126,5 +126,21 @@ class PlaybackLogicTest {
         assertNotEquals(ExternalSubtitleSource.externalId(bytes),ExternalSubtitleSource.externalId("different".toByteArray()))
         assertEquals("file.srt",ExternalSubtitleSource.safeName("folder/file.srt"))
     }
+    @Test fun subtitleCatPathBracketsAreEscapedWithoutDoubleEncoding(){
+        val original="https://www.subtitlecat.com/subs/1777/The%20Odyssey%20(2026)%201080p%20BluRay_[English]-en.srt"
+        val url=ExternalSubtitleSource.checkedUrl(original)
+        assertEquals("https://www.subtitlecat.com/subs/1777/The%20Odyssey%20(2026)%201080p%20BluRay_%5BEnglish%5D-en.srt",url.toString())
+        assertEquals("a=one%20two&sig=A%2FB+C",ExternalSubtitleSource.checkedUrl("https://example.org/a%20b.srt?a=one%20two&sig=A%2FB+C").query)
+        assertTrue(ExternalSubtitleSource.checkedUrl("https://example.org/my subtitle.srt").path.contains("%20"))
+        assertTrue(runCatching{ExternalSubtitleSource.checkedUrl("https://user:pw@example.org/a.srt")}.isFailure)
+    }
+    @Test fun subtitleUploadNamesAreSafeAndHaveSupportedExtension(){
+        val srt="1\n00:00:01,000 --> 00:00:02,000\nTest".toByteArray()
+        val vtt="WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nTest".toByteArray()
+        assertEquals("English.srt",ExternalSubtitleSource.uploadName("../../English.srt",srt))
+        assertEquals("Download.vtt",ExternalSubtitleSource.uploadName("Download",vtt))
+        val safe=ExternalSubtitleSource.uploadName("bad\"\r\nname.srt",srt)
+        assertTrue(safe.endsWith(".srt")&&!safe.contains('"')&&!safe.contains('\r')&&!safe.contains('\n'))
+    }
 }
 
