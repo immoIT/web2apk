@@ -98,4 +98,33 @@ class PlaybackLogicTest {
         assertEquals(listOf("B"),replaced.at(1_500L))
         assertEquals(emptyList<String>(),replaced.at(2_500L))
     }
+    @Test fun syncAdjustsInFiveSecondStepsAndPreservesPlaybackPosition(){
+        assertEquals(5_000_000L,PlaybackLogic.offsetAfterStep(0,1))
+        assertEquals(-5_000_000L,PlaybackLogic.offsetAfterStep(0,-1))
+        assertEquals(0L,PlaybackLogic.offsetAfterStep(5_000_000,-1))
+        assertEquals(PlaybackLogic.MAX_SUBTITLE_OFFSET_US,PlaybackLogic.offsetAfterStep(PlaybackLogic.MAX_SUBTITLE_OFFSET_US,1))
+        assertEquals(-PlaybackLogic.MAX_SUBTITLE_OFFSET_US,PlaybackLogic.offsetAfterStep(-PlaybackLogic.MAX_SUBTITLE_OFFSET_US,-1))
+        val index=TimedCueIndex(listOf(TimedCueIndex.Interval(10_000_000L,12_000_000L,listOf("caption"))),true)
+        assertEquals(emptyList<String>(),index.at(PlaybackLogic.subtitleClockUs(10_000,5_000_000)))
+        assertEquals(listOf("caption"),index.at(PlaybackLogic.subtitleClockUs(15_000,5_000_000)))
+        assertEquals(listOf("caption"),index.at(PlaybackLogic.subtitleClockUs(5_000,-5_000_000)))
+    }
+    @Test fun acceptsOnlyDirectHttpsSubtitleUrls(){
+        assertEquals("example.org",ExternalSubtitleSource.checkedUrl(" https://example.org/captions.srt?token=test ").host)
+        listOf("file:///tmp/sub.srt","http://example.org/sub.srt","ftp://host/sub","https://user:secret@example.org/a.srt","https://example.org/srt#token","https:///bad").forEach{
+            assertTrue(runCatching{ExternalSubtitleSource.checkedUrl(it)}.isFailure)
+        }
+    }
+    @Test fun validatesSubtitleInputBoundsAndKeepsStableImportedIdentity(){
+        val bytes="1\n00:00:01,000 --> 00:00:02,000\nTest".toByteArray()
+        assertArrayEquals(bytes,ExternalSubtitleSource.read(bytes.inputStream(),bytes.size.toLong()))
+        assertTrue(runCatching{ExternalSubtitleSource.read(bytes.inputStream(),bytes.size.toLong()+1)}.isFailure)
+        assertTrue(runCatching{ExternalSubtitleSource.read(ByteArray(0).inputStream())}.isFailure)
+        assertTrue(runCatching{ExternalSubtitleSource.read(bytes.inputStream(),ExternalSubtitleSource.MAX_BYTES.toLong()+1)}.isFailure)
+        assertTrue(runCatching{ExternalSubtitleSource.read(ByteArray(ExternalSubtitleSource.MAX_BYTES+1).inputStream())}.isFailure)
+        assertEquals(ExternalSubtitleSource.externalId(bytes),ExternalSubtitleSource.externalId(bytes.copyOf()))
+        assertNotEquals(ExternalSubtitleSource.externalId(bytes),ExternalSubtitleSource.externalId("different".toByteArray()))
+        assertEquals("file.srt",ExternalSubtitleSource.safeName("folder/file.srt"))
+    }
 }
+

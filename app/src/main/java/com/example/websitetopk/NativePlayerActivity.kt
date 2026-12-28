@@ -1,6 +1,11 @@
 package com.example.websitetopk
 
 import android.net.Uri
+import android.content.Intent
+import android.provider.OpenableColumns
+import android.widget.EditText
+import android.text.InputType
+import androidx.appcompat.app.AlertDialog
 import android.content.res.ColorStateList
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.LoudnessEnhancer
@@ -52,6 +57,7 @@ import java.util.concurrent.Future
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class NativePlayerActivity : AppCompatActivity() {
+    private companion object {const val REQUEST_SUBTITLE_FILE=7011}
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
     private lateinit var status: TextView
@@ -76,6 +82,12 @@ class NativePlayerActivity : AppCompatActivity() {
     private var subtitleOffsetUs = 0L
     private var subtitleGeneration = 0
     private var subtitleLoad: Future<*>? = null
+    private val subtitleExecutor = Executors.newSingleThreadExecutor()
+    private lateinit var externalStore: ExternalSubtitleStore
+    private var externalTrack: JSONObject? = null
+    private val subtitleSyncPrefs by lazy {getSharedPreferences("bolt_subtitle_sync",MODE_PRIVATE)}
+    private val externalMetaPrefs by lazy {getSharedPreferences("bolt_external_subtitle",MODE_PRIVATE)}
+    private val externalMetaKey get()=ExternalSubtitleSource.digest(id.toByteArray(Charsets.UTF_8))
     private var lastCues: List<Cue> = emptyList()
     private val playbackHandler = Handler(Looper.getMainLooper())
     private var lastPositionSave = 0L
@@ -111,6 +123,11 @@ class NativePlayerActivity : AppCompatActivity() {
         id = intent.getStringExtra("id").orEmpty()
         title = intent.getStringExtra("title") ?: "Video"
         if (id.isBlank()) { finish(); return }
+        externalStore=ExternalSubtitleStore(this,id)
+        val savedExternalId=externalMetaPrefs.getString("$externalMetaKey.id",null)
+        val savedExternalName=externalMetaPrefs.getString("$externalMetaKey.name",null)
+        if(!savedExternalId.isNullOrBlank()&&!savedExternalName.isNullOrBlank())
+            externalTrack=externalJson(savedExternalId,savedExternalName)
         val startBeginning = getSharedPreferences("bolt_ui", MODE_PRIVATE).getBoolean("start_beginning", false)
         resumeMs = PlaybackLogic.initialPosition(startBeginning, prefs.getLong(id, 0L), savedInstanceState?.getLong("resume_ms"))
         playWhenReady = savedInstanceState?.getBoolean("play_when_ready", true) ?: true
@@ -200,6 +217,8 @@ class NativePlayerActivity : AppCompatActivity() {
         setContentView(root)
         playerView.requestFocus()
         playerView.showController()
+        if(externalTrack?.optString("id")==subtitlePrefs.getString(id,null)&&externalTrack!=null)
+            selectSubtitle(externalTrack,rememberSelection=false)
         fetchOptions()
     }
 
@@ -409,7 +428,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         subtitlePrefs.getString(id, null),
                         subtitles.map { it.optString("id") }
                     )
-                    if (restored >= 0) selectSubtitle(subtitles[restored], rememberSelection = false)
+                    if (subtitleGeneration==0 && restored >= 0) selectSubtitle(subtitles[restored], rememberSelection = false)
                 }
             }
         }
@@ -458,13 +477,111 @@ class NativePlayerActivity : AppCompatActivity() {
             }
         }
     }
+    private fun externalJson(trackId:String,name:String)=JSONObject().put("id",trackId).put("name",name).put("source","external")
     private fun chooseSubtitles() {
-        if (!loadedOptions) { Toast.makeText(this, "Loading subtitles…", Toast.LENGTH_SHORT).show(); return }
-        val labels = listOf("Off") + subtitles.map { it.optString("name") } +
-            "Text size  •  ${subtitleSizePercent}%"
-        optionList("Subtitles","Select track or adjust text size",labels,if(subtitle==null)0 else subtitles.indexOf(subtitle)+1){which->
-            if (which == labels.lastIndex) chooseSubtitleSize()
-            else selectSubtitle(if(which==0)null else subtitles[which-1])
+        val tracks=subtitles+listOfNotNull(externalTrack)
+        val labels = listOf("Off") + tracks.map { it.optString("name").let {name->if(it.optString("source")=="external")"$name  •  Local" else name} } +
+            listOf("Upload subtitle file","Paste subtitle link","Sync  •  ${formatOffset()}", "Text size  •  ${subtitleSizePercent}%")
+        val selected=if(subtitle==null)0 else tracks.indexOfFirst{it.optString("id")==subtitle?.optString("id")}+1
+        optionList("Subtitles",if(loadedOptions)"Select a track, import a file or adjust sync" else "Drive tracks loading; external import available",labels,selected){which->
+            when(which){
+                0->selectSubtitle(null)
+                in 1..tracks.size->selectSubtitle(tracks[which-1])
+                tracks.size+1->pickSubtitleFile()
+                tracks.size+2->pasteSubtitleLink()
+                tracks.size+3->chooseSubtitleSync()
+                else->chooseSubtitleSize()
+            }
+        }
+    }
+    private fun formatOffset():String {
+        val seconds=subtitleOffsetUs/1_000_000.0
+        return if(subtitleOffsetUs==0L)"0s" else String.format(java.util.Locale.US,"%+.1fs",seconds)
+    }
+    private fun syncKey(trackId:String)=ExternalSubtitleSource.digest((id+"\u0000"+trackId).toByteArray(Charsets.UTF_8))
+    private fun chooseSubtitleSync(){
+        val trackId=subtitle?.optString("id").orEmpty()
+        if(trackId.isBlank()){Toast.makeText(this,"Select subtitles first.",Toast.LENGTH_SHORT).show();chooseSubtitles();return}
+        optionList("Subtitle sync","Current offset: ${formatOffset()}",listOf("−5s  •  Earlier","+5s  •  Later","Reset  •  0s")){which->
+            subtitleOffsetUs=when(which){0->PlaybackLogic.offsetAfterStep(subtitleOffsetUs,-1);1->PlaybackLogic.offsetAfterStep(subtitleOffsetUs,1);else->0L}
+            subtitleSyncPrefs.edit().putLong(syncKey(trackId),subtitleOffsetUs).apply()
+            clearRenderedSubtitles();renderSubtitles()
+            chooseSubtitleSync()
+        }
+    }
+    private fun pickSubtitleFile(){
+        val intent=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type="*/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try{startActivityForResult(intent,REQUEST_SUBTITLE_FILE)}
+        catch(_:android.content.ActivityNotFoundException){Toast.makeText(this,"No file picker. Use Paste subtitle link instead.",Toast.LENGTH_LONG).show()}
+    }
+    @Deprecated("Android activity result callback")
+    override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
+        super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode!=REQUEST_SUBTITLE_FILE||resultCode!=RESULT_OK)return
+        val uri=data?.data?:return
+        if(uri.scheme!="content"){Toast.makeText(this,"Select a subtitle document.",Toast.LENGTH_SHORT).show();return}
+        importSubtitle {
+            val name=runCatching{contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{
+                if(it.moveToFirst())it.getString(0) else null
+            }}.getOrNull()?:"Subtitle.srt"
+            val bytes=contentResolver.openInputStream(uri)?.use{ExternalSubtitleSource.read(it)}?:error("Cannot open subtitle file.")
+            ExternalSubtitleSource.Download(name,bytes)
+        }
+    }
+    private fun pasteSubtitleLink(){
+        val input=EditText(this).apply{
+            hint="https://example.com/subtitle.srt"
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true);setTextIsSelectable(false);setPadding(dp(16),dp(8),dp(16),dp(8))
+        }
+        val dialog=AlertDialog.Builder(this).setTitle("Subtitle link")
+            .setMessage("Paste a direct HTTPS link to an SRT, VTT, ASS or SSA file.")
+            .setView(input).setNegativeButton("Cancel",null).setPositiveButton("Load",null).create()
+        dialog.setOnShowListener{
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+                val url=input.text.toString().trim()
+                if(runCatching{ExternalSubtitleSource.checkedUrl(url)}.isFailure){
+                    input.error="Enter a direct HTTPS subtitle link";return@setOnClickListener
+                }
+                dialog.dismiss()
+                importSubtitle {ExternalSubtitleSource.download(url)}
+            }
+        }
+        dialog.show()
+    }
+    private fun importSubtitle(read:()->ExternalSubtitleSource.Download){
+        subtitleLoad?.cancel(true)
+        val generation=++subtitleGeneration
+        Toast.makeText(this,"Loading subtitles…",Toast.LENGTH_SHORT).show()
+        subtitleLoad=subtitleExecutor.submit{
+            val result=runCatching{
+                val source=read()
+                val name=ExternalSubtitleSource.safeName(source.name)
+                val parsed=SubtitleTrackParser.parse(name,source.bytes)
+                // Parse before replacing the old track. Invalid files retain previous selection.
+                if(Thread.currentThread().isInterrupted)throw java.io.InterruptedIOException("Subtitle selection cancelled.")
+                val stored=externalStore.write(name,source.bytes)
+                stored to parsed
+            }
+            runOnUiThread{
+                if(!isFinishing&&!isDestroyed&&generation==subtitleGeneration){
+                    result.onSuccess{(stored,index)->
+                        externalTrack=externalJson(stored.id,stored.name)
+                        externalMetaPrefs.edit().putString("$externalMetaKey.id",stored.id).putString("$externalMetaKey.name",stored.name).apply()
+                        subtitlePrefs.edit().putString(id,stored.id).apply()
+                        subtitle=externalTrack;subtitleIndex=index
+                        subtitleOffsetUs=subtitleSyncPrefs.getLong(syncKey(stored.id),0L).coerceIn(-PlaybackLogic.MAX_SUBTITLE_OFFSET_US,PlaybackLogic.MAX_SUBTITLE_OFFSET_US)
+                        clearRenderedSubtitles();refreshSubtitleUi();renderSubtitles()
+                        Toast.makeText(this,"Subtitle added.",Toast.LENGTH_SHORT).show()
+                    }.onFailure{
+                        Toast.makeText(this,"Could not load subtitle. Check format, direct HTTPS link or 8 MB limit. Previous track kept.",Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
     }
     private fun chooseSubtitleSize() {
@@ -504,7 +621,7 @@ class NativePlayerActivity : AppCompatActivity() {
             if (lastCues.isNotEmpty()) clearRenderedSubtitles()
             return
         }
-        val cues=index.at(p.currentPosition*1000L-subtitleOffsetUs)
+        val cues=index.at(PlaybackLogic.subtitleClockUs(p.currentPosition,subtitleOffsetUs))
         if (cues != lastCues) {
             lastCues=cues
             subtitleOverlay.setCues(cues)
@@ -528,14 +645,22 @@ class NativePlayerActivity : AppCompatActivity() {
         if(next==null)return
         val name=next.optString("name")
         if(rememberSelection) Toast.makeText(this,"Loading subtitles…",Toast.LENGTH_SHORT).show()
-        subtitleLoad=executor.submit {
+        subtitleLoad=subtitleExecutor.submit {
             val result=runCatching {
-                val bytes=BoltApi.subtitleBytes(subId)
+                val isExternal=next.optString("source")=="external"
+                val bytes=if(isExternal){
+                    val saved=externalStore.read(subId)
+                    require(saved!=null&&saved.id==subId){"Imported subtitle no longer available. Import again."}
+                    saved.bytes
+                }else BoltApi.subtitleBytes(subId)
                 val parsed=SubtitleTrackParser.parse(name,bytes)
-                val offset=runCatching {
-                    BoltApi.obj("/subtitle_sync/"+Uri.encode(id)).optDouble("offset",0.0)
-                }.getOrDefault(0.0)
-                parsed to if(offset.isFinite()) (offset.coerceIn(-3600.0,3600.0)*1_000_000.0).toLong() else 0L
+                val key=syncKey(subId)
+                val offset=if(subtitleSyncPrefs.contains(key))subtitleSyncPrefs.getLong(key,0L)
+                    else if(isExternal)0L else {
+                        val seconds=runCatching{BoltApi.obj("/subtitle_sync/"+Uri.encode(id)).optDouble("offset",0.0)}.getOrDefault(0.0)
+                        if(seconds.isFinite())(seconds.coerceIn(-3600.0,3600.0)*1_000_000.0).toLong() else 0L
+                    }
+                parsed to offset.coerceIn(-PlaybackLogic.MAX_SUBTITLE_OFFSET_US,PlaybackLogic.MAX_SUBTITLE_OFFSET_US)
             }
             runOnUiThread {
                 if (!isFinishing && !isDestroyed && generation==subtitleGeneration) {
@@ -723,5 +848,6 @@ class NativePlayerActivity : AppCompatActivity() {
         oldPlayer?.release()
         super.onStop()
     }
-    override fun onDestroy() { playbackHandler.removeCallbacks(playbackTick);subtitleLoad?.cancel(true);executor.shutdownNow();super.onDestroy() }
+    override fun onDestroy() { playbackHandler.removeCallbacks(playbackTick);subtitleLoad?.cancel(true);subtitleExecutor.shutdownNow();executor.shutdownNow();super.onDestroy() }
 }
+
