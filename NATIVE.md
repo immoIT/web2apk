@@ -15,3 +15,6 @@ The app uses native Android Views styled with the original light/dark Bootstrap 
 
 ## v1.7.8 subtitle controls
 The Subtitles menu accepts local SRT/VTT/ASS/SSA documents (read privately on the device, no server upload) and direct HTTPS links. Up to 8 MiB per subtitle, bounded device cache, persisted selected track and per-video/per-track sync. +5s delays cues, −5s advances them; Reset restores 0 seconds. The existing Drive track offset is used until a local timing override is set. No video seek or restart is required.
+
+## v1.7.9 subtitle upload
+Validated local files and direct HTTPS links are uploaded through the dedicated native subtitle endpoint into the current video’s Drive parent. Existing URL escapes are preserved and raw path brackets are encoded. The returned Drive ID is listed and selected immediately; the Drive track list is refreshed. Failed uploads keep a local pending track and can be manually retried using the cloud icon. Upload, link, timing, reset and text-size actions are icon-only with accessible descriptions. The server must support the private native subtitle upload endpoint.
