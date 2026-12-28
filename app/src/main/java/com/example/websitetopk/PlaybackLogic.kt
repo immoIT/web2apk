@@ -18,6 +18,13 @@ internal object PlaybackLogic {
         videoWidth > 0 && videoHeight > 0 && viewportWidth > 0 && viewportHeight > 0 &&
             pixelRatio.isFinite() && pixelRatio > 0f &&
             videoWidth.toDouble() * pixelRatio * viewportHeight > viewportWidth.toDouble() * videoHeight
+    const val SUBTITLE_STEP_US=5_000_000L
+    const val MAX_SUBTITLE_OFFSET_US=3_600_000_000L
+    fun offsetAfterStep(offsetUs:Long,steps:Int):Long=
+        (offsetUs.coerceIn(-MAX_SUBTITLE_OFFSET_US,MAX_SUBTITLE_OFFSET_US)+steps.coerceIn(-1,1)*SUBTITLE_STEP_US)
+            .coerceIn(-MAX_SUBTITLE_OFFSET_US,MAX_SUBTITLE_OFFSET_US)
+    /** Positive delay means show a cue later, negative means show it earlier. */
+    fun subtitleClockUs(positionMs:Long,delayUs:Long):Long=positionMs*1000L-delayUs
     val SUBTITLE_SIZES = listOf(60, 75, 90, 100, 110, 125, 150)
     // Use the shorter viewport edge rather than portrait height; avoid giant phone captions.
     fun subtitleTextPixels(width: Int, height: Int, percent: Int): Float =
@@ -68,3 +75,4 @@ internal class TimedCueIndex<T>(intervals: List<Interval<T>>, private val merge:
         return result.asReversed().flatten()
     }
 }
+
