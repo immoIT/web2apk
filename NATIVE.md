@@ -18,3 +18,6 @@ The Subtitles menu accepts local SRT/VTT/ASS/SSA documents (read privately on th
 
 ## v1.7.9 subtitle upload
 Validated local files and direct HTTPS links are uploaded through the dedicated native subtitle endpoint into the current video’s Drive parent. Existing URL escapes are preserved and raw path brackets are encoded. The returned Drive ID is listed and selected immediately; the Drive track list is refreshed. Failed uploads keep a local pending track and can be manually retried using the cloud icon. Upload, link, timing, reset and text-size actions are icon-only with accessible descriptions. The server must support the private native subtitle upload endpoint.
+
+## v1.8.0 VobSub extraction
+Library → Extract subtitles includes server-advertised VobSub original IDX/SUB and optional SRT OCR formats. Text tracks remain unchanged. Original is the default, OCR can contain recognition mistakes. Matching IDX/SUB files in the same Drive folder can be queued together from the Library file actions; the app uses a unique matching filename prefix for the two downloads. The backend must advertise available bitmap extraction/OCR capabilities.
