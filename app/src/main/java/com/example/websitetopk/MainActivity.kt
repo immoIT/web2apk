@@ -772,6 +772,48 @@ class MainActivity : AppCompatActivity() {
         }
         presentPanel(wrap)
     }
+    private fun siblingNodes(nodes:List<DriveNode>,id:String):List<DriveNode>?{
+        if(nodes.any{it.id==id})return nodes
+        for(folder in nodes.filter{it.folder})siblingNodes(folder.children,id)?.let{return it}
+        return null
+    }
+    private fun findVobSubPair(node:DriveNode):List<DriveNode>{
+        if(node.extension !in setOf("idx","sub"))return emptyList()
+        val siblings=siblingNodes(rootNodes,node.id)?.filter{!it.folder}?:return emptyList()
+        val selected=siblings.indexOfFirst{it.id==node.id}
+        val pair=NativeUiLogic.vobSubPairIndices(siblings.map{it.name},selected)?:return emptyList()
+        return listOf(siblings[pair.first],siblings[pair.second])
+    }
+    private fun saveVobSubPair(pair:List<DriveNode>){
+        require(pair.size==2)
+        val stem=ExternalSubtitleSource.safeName(pair[0].name).substringBeforeLast('.')
+            .replace(Regex("[^A-Za-z0-9._() -]"),"_").trim(' ','.').take(100).ifBlank{"VobSub"}
+        // Unique matching basename prevents mixing files from earlier downloads.
+        val target=stem+"-"+java.util.UUID.randomUUID().toString().take(8)
+        val wrap=screen("Download VobSub",pair[0].name.substringBeforeLast('.'))
+        val body=screenBody(wrap)
+        body.addView(label("Both matching files will be saved together in Downloads.",15,muted))
+        pair.forEach{body.addView(label(it.name+"  •  "+displayBytes(it.size),14,white))}
+        screenActions(wrap,"Cancel","Download"){
+            dismissPanel()
+            val manager=getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val queued=mutableListOf<Long>()
+            runCatching{
+                pair.forEach{n->
+                    val filename=target+"."+n.extension
+                    val req=DownloadManager.Request(Uri.parse(BoltApi.download(n.id)))
+                        .setTitle(filename).setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,filename)
+                    queued.add(manager.enqueue(req))
+                }
+                toast("IDX and SUB downloads queued")
+            }.onFailure{
+                if(queued.isNotEmpty())runCatching{manager.remove(*queued.toLongArray())}
+                toast("Unable to queue both VobSub files.")
+            }
+        }
+        presentPanel(wrap)
+    }
     private fun fileOptions(n: DriveNode) {
         val choices = mutableListOf<Pair<String, () -> Unit>>()
         if (n.folder) {
@@ -787,6 +829,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             if (n.playable) choices.add("Play" to { openNode(n) })
             choices.add("Download to device" to { saveFile(n) })
+            val vobPair=findVobSubPair(n)
+            if(vobPair.isNotEmpty())choices.add("Download VobSub pair" to {saveVobSubPair(vobPair)})
             if (n.playable) {
                 choices.add("Extract audio" to { action("/extract_audio_manual", BoltApi.json("file_id" to n.id, "filename" to n.name, "convert_hq" to themePrefs.getBoolean("convert_audio",false))) { navigate("Tasks") } })
                 choices.add("Extract subtitles" to { action("/extract_subs_manual", BoltApi.json("file_id" to n.id, "filename" to n.name)) { navigate("Tasks") } })
@@ -808,8 +852,8 @@ class MainActivity : AppCompatActivity() {
         wrap.addView(top)
         wrap.addView(View(this).apply {setBackgroundColor(lineColor)},LinearLayout.LayoutParams(-1,dp(1)).apply {bottomMargin=dp(9)})
         val list=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL}
-        val symbols=mapOf("Toggle folder lock" to "▣","Start auto extraction" to "▶","Stop auto extraction" to "■","Play" to "▶","Download to device" to "↓","Extract audio" to "♫","Extract subtitles" to "CC","Upload subtitle URL" to "↑","Delete from Drive" to "×")
-        val descriptions=mapOf("Toggle folder lock" to "Show or hide this folder","Start auto extraction" to "Extract audio and subtitles automatically","Stop auto extraction" to "End background extraction","Play" to "Open in native player","Download to device" to "Save a local copy","Extract audio" to "Create external audio tracks","Extract subtitles" to "Create subtitle files","Upload subtitle URL" to "Import a subtitle","Delete from Drive" to "Permanently remove this item")
+        val symbols=mapOf("Toggle folder lock" to "▣","Start auto extraction" to "▶","Stop auto extraction" to "■","Play" to "▶","Download to device" to "↓","Download VobSub pair" to "↓","Extract audio" to "♫","Extract subtitles" to "CC","Upload subtitle URL" to "↑","Delete from Drive" to "×")
+        val descriptions=mapOf("Toggle folder lock" to "Show or hide this folder","Start auto extraction" to "Extract audio and subtitles automatically","Stop auto extraction" to "End background extraction","Play" to "Open in native player","Download to device" to "Save a local copy","Download VobSub pair" to "Save matching IDX and SUB files","Extract audio" to "Create external audio tracks","Extract subtitles" to "Create subtitle files","Upload subtitle URL" to "Import a subtitle","Delete from Drive" to "Permanently remove this item")
         for((name,run) in choices) {
             val tone=when(name) {"Delete from Drive","Stop auto extraction"->danger;"Start auto extraction","Play"->success;else->accent}
             val item=LinearLayout(this).apply {
@@ -1117,6 +1161,13 @@ class MainActivity : AppCompatActivity() {
         val labels=items.map {if(phase=="select_audio") audioLanguageLabel(it) else it.optString("filename",it.optString("name",it.optString("path",it.optString("lang","Track "+it.optInt("index")))))}
         val audioSource=data.optString("source_filename").ifBlank {data.optString("filename").ifBlank {"Source video"}}
         val checked=BooleanArray(items.size){true}
+        val vobOptions=items.map{track->
+            if(phase!="select_subs")emptyList() else {
+                val formats=track.optJSONArray("formats")?:JSONArray()
+                NativeUiLogic.vobSubFormats(track.optString("codec"),(0 until formats.length()).map{formats.optString(it)})
+            }
+        }
+        val chosenFormats=vobOptions.map{it.firstOrNull().orEmpty()}.toMutableList()
         val wrap=screen(title,if(phase=="select_audio")audioSource else data.optString("filename"))
         val summary=label("",14,accent,true)
         val bar=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
@@ -1163,7 +1214,25 @@ class MainActivity : AppCompatActivity() {
                 },LinearLayout.LayoutParams(0,-2,1f))
                 names.addView(badges,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(5)})
                 item.contentDescription=audioSource+", "+lang+", "+detail
-            } else names.addView(label(detail,12,muted))
+            } else {
+                names.addView(label(detail,12,muted))
+                val outputs=vobOptions[i]
+                if(outputs.isNotEmpty()){
+                    val format=button(NativeUiLogic.vobSubFormatLabel(chosenFormats[i])){}.apply{
+                        isEnabled=outputs.size>1;setTextColor(accent)
+                        contentDescription="Output: "+NativeUiLogic.vobSubFormatLabel(chosenFormats[i])
+                        setOnClickListener{
+                            if(outputs.size>1){
+                                chosenFormats[i]=outputs[(outputs.indexOf(chosenFormats[i])+1)%outputs.size]
+                                text=NativeUiLogic.vobSubFormatLabel(chosenFormats[i])
+                                contentDescription="Output: "+text
+                            }
+                        }
+                    }
+                    names.addView(format,LinearLayout.LayoutParams(-2,-2).apply{topMargin=dp(4)})
+                    if(outputs.contains("srt_ocr"))names.addView(label("OCR may contain recognition errors; original images retained.",11,muted))
+                }
+            }
             item.addView(names,LinearLayout.LayoutParams(0,-2,1f))
             val box=CheckBox(widgetContext).apply {
                 isChecked=true;buttonTintList=android.content.res.ColorStateList.valueOf(accent)
@@ -1177,7 +1246,13 @@ class MainActivity : AppCompatActivity() {
             val ids=JSONArray()
             items.forEachIndexed {i,v->if(checked[i])ids.put(v.optInt("index",i))}
             if(ids.length()==0){toast("Choose at least one item");return@screenActions}
-            submitted=emit(event,BoltApi.json("download_id" to id,"selected_indices" to ids))
+            val payload=BoltApi.json("download_id" to id,"selected_indices" to ids)
+            if(phase=="select_subs"){
+                val formats=JSONObject()
+                items.forEachIndexed {i,v->if(checked[i]&&chosenFormats[i].isNotEmpty())formats.put(v.optInt("index",i).toString(),chosenFormats[i])}
+                if(formats.length()>0)payload.put("subtitle_formats",formats)
+            }
+            submitted=emit(event,payload)
             if(submitted)dismissPanel()
         }
         presentPanel(wrap,close)
@@ -1442,3 +1517,4 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 }
+
