@@ -33,4 +33,20 @@ class NativeUiLogicTest {
         assertTrue(NativeUiLogic.hasFileSize("7.2 GB"))
         assertFalse(NativeUiLogic.hasFileSize("0 B"))
     }
+    @Test fun vobSubChoicesRequireAdvertisedSupportAndDefaultToOriginal(){
+        assertEquals(listOf("vobsub","srt_ocr"),NativeUiLogic.vobSubFormats("DVD_SUBTITLE",listOf("srt_ocr","vobsub","bogus")))
+        assertEquals(listOf("vobsub"),NativeUiLogic.vobSubFormats("S_VOBSUB",listOf("vobsub")))
+        assertEquals(emptyList<String>(),NativeUiLogic.vobSubFormats("DVD_SUBTITLE",emptyList()))
+        assertEquals(emptyList<String>(),NativeUiLogic.vobSubFormats("SUBRIP",listOf("vobsub","srt_ocr")))
+        assertEquals("IDX + SUB",NativeUiLogic.vobSubFormatLabel("vobsub"))
+        assertEquals("SRT (OCR)",NativeUiLogic.vobSubFormatLabel("srt_ocr"))
+    }
+    @Test fun matchOnlyCompleteUnambiguousSiblingPairs(){
+        assertEquals(0 to 1,NativeUiLogic.vobSubPairIndices(listOf("ENG.idx","ENG.sub","HIN.sub"),1))
+        assertEquals(0 to 1,NativeUiLogic.vobSubPairIndices(listOf("ENG.IDX","eng.SUB"),0))
+        assertNull(NativeUiLogic.vobSubPairIndices(listOf("ENG.idx","HIN.sub"),0))
+        assertNull(NativeUiLogic.vobSubPairIndices(listOf("ENG.idx","ENG.sub","eng.SUB"),0))
+        assertNull(NativeUiLogic.vobSubPairIndices(listOf("ENG.srt"),0))
+    }
 }
+
