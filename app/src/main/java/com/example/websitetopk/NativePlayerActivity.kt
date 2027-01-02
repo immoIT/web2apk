@@ -18,6 +18,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.SeekBar
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -60,6 +61,13 @@ class NativePlayerActivity : AppCompatActivity() {
     private companion object {const val REQUEST_SUBTITLE_FILE=7011}
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
+    private lateinit var loadingIndicator: ProgressBar
+    private var playbackLoading=true
+    private var renderedFirstFrame=false
+    private var previouslyPresented=false
+    private var playbackFailed=false
+    private var sourceTransition=false
+    private var closingOnEnd=false
     private lateinit var status: TextView
     private lateinit var root: FrameLayout
     private lateinit var subBtn: ImageButton
@@ -150,10 +158,11 @@ class NativePlayerActivity : AppCompatActivity() {
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
         root=FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         playerView=PlayerView(this).apply {
-            useController=true
+            useController=false
             setControllerShowTimeoutMs(3000)
             setControllerAutoShow(true)
-            setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+            // A dedicated loader covers preparation before ExoPlayer reaches BUFFERING.
+            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             setShowNextButton(false); setShowPreviousButton(false)
             isFocusable=true
         }
@@ -176,6 +185,13 @@ class NativePlayerActivity : AppCompatActivity() {
             setBottomPaddingFraction(.08f)
         }
         root.addView(subtitleOverlay, FrameLayout.LayoutParams(-1,-1))
+        loadingIndicator=ProgressBar(this).apply {
+            isIndeterminate=true
+            indeterminateTintList=ColorStateList.valueOf(Color.WHITE)
+            contentDescription="Loading video"
+            isFocusable=false;isClickable=false
+        }
+        root.addView(loadingIndicator,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.CENTER))
         applySubtitleSize()
         styleNativeControls(playerView)
         playerView.findViewById<DefaultTimeBar>(androidx.media3.ui.R.id.exo_progress)?.apply {
@@ -219,13 +235,15 @@ class NativePlayerActivity : AppCompatActivity() {
             setMargins(dp(10),0,dp(10),dp(78))
         })
         playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
-            head.visibility=if(optionPanel==null)visibility else View.GONE
-            actions.visibility=if(optionPanel==null)visibility else View.GONE
-            subtitleOverlay.setBottomPaddingFraction(if(visibility==View.VISIBLE) .19f else .08f)
+            val shown=optionPanel==null && !playbackLoading && visibility==View.VISIBLE
+            head.visibility=if(shown)View.VISIBLE else View.GONE
+            actions.visibility=if(shown)View.VISIBLE else View.GONE
+            subtitleOverlay.setBottomPaddingFraction(if(shown) .19f else .08f)
         })
+        head.visibility=View.GONE;actions.visibility=View.GONE
         setContentView(root)
         playerView.requestFocus()
-        playerView.showController()
+        playerView.hideController()
         externalTracks.firstOrNull{it.optString("id")==subtitlePrefs.getString(id,null)}
             ?.let{selectSubtitle(it,rememberSelection=false)}
         fetchOptions()
@@ -304,7 +322,8 @@ class NativePlayerActivity : AppCompatActivity() {
         val old=optionPanel ?: return
         root.removeView(old);optionPanel=null;subtitleMenuOpen=false
         volumeSlider=null;volumeValue=null
-        playerView.requestFocus();playerView.showController()
+        playerView.requestFocus()
+        if(!playbackLoading)playerView.showController()
     }
     private fun optionList(title:String,subtitle:String,labels:List<String>,selected:Int=-1,tools:((LinearLayout)->Unit)?=null,onChoose:(Int)->Unit) {
         optionPanel?.let {root.removeView(it)};optionPanel=null
@@ -356,75 +375,137 @@ class NativePlayerActivity : AppCompatActivity() {
     @Deprecated("Deprecated by Android API")
     override fun onBackPressed(){if(optionPanel!=null)closeOptions() else super.onBackPressed()}
 
+    private fun setPlaybackLoading(show:Boolean,revealControls:Boolean=false) {
+        if(playbackLoading==show)return
+        playbackLoading=show
+        loadingIndicator.visibility=if(show)View.VISIBLE else View.GONE
+        playerView.useController=!show
+        if(show){
+            playerView.hideController();head.visibility=View.GONE;actions.visibility=View.GONE
+            clearRenderedSubtitles()
+        }else{
+            if(revealControls&&optionPanel==null)playerView.showController() else playerView.hideController()
+            renderSubtitles()
+        }
+    }
+    private fun refreshPlaybackPresentation(p:ExoPlayer) {
+        if(player!==p || isFinishing || isDestroyed || closingOnEnd || sourceTransition)return
+        val phase=when(p.playbackState){
+            Player.STATE_READY->PlaybackLogic.Phase.READY
+            Player.STATE_BUFFERING->PlaybackLogic.Phase.BUFFERING
+            Player.STATE_ENDED->PlaybackLogic.Phase.ENDED
+            else->PlaybackLogic.Phase.PREPARING
+        }
+        val suppressed=p.playbackSuppressionReason!=Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        val presentation=PlaybackLogic.presentation(phase,p.playWhenReady,p.isPlaying,
+            p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO),renderedFirstFrame,
+            previouslyPresented,playbackFailed,suppressed)
+        if(presentation.close){
+            // Only the player's completed timeline closes the activity; never close on pause or error.
+            closingOnEnd=true
+            resumeMs=0L;prefs.edit().remove(id).apply()
+            loadingIndicator.visibility=View.GONE
+            playerView.hideController();head.visibility=View.GONE;actions.visibility=View.GONE
+            clearRenderedSubtitles()
+            finish()
+            return
+        }
+        if(phase==PlaybackLogic.Phase.READY && !presentation.loading && !playbackFailed)previouslyPresented=true
+        setPlaybackLoading(presentation.loading,!p.playWhenReady||suppressed||playbackFailed)
+    }
     private fun createPlayer(): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(20_000, 90_000, 2_000, 4_000)
             .build()
-        return ExoPlayer.Builder(this).setLoadControl(loadControl)
+        val p=ExoPlayer.Builder(this).setLoadControl(loadControl)
             .setSeekBackIncrementMs(PlaybackLogic.SEEK_INCREMENT_MS)
             .setSeekForwardIncrementMs(PlaybackLogic.SEEK_INCREMENT_MS)
-            .build().apply {
-            addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    status.text = when (playbackState) {
-                        Player.STATE_BUFFERING -> "$title  •  Buffering"
-                        Player.STATE_READY -> title
-                        Player.STATE_ENDED -> "$title  •  Finished"
-                        else -> title
-                    }
-                    if (playbackState == Player.STATE_ENDED) {
-                        resumeMs = 0L
-                        prefs.edit().remove(id).apply()
-                        clearRenderedSubtitles()
-                    } else if (playbackState == Player.STATE_READY) {
-                        applyVolume()
-                        renderSubtitles()
-                    }
+            .build()
+        p.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if(player!==p || closingOnEnd || playbackFailed)return
+                status.text = when (playbackState) {
+                    Player.STATE_BUFFERING -> "$title  •  Buffering"
+                    Player.STATE_READY -> title
+                    Player.STATE_ENDED -> "$title  •  Finished"
+                    else -> title
                 }
-                override fun onAudioSessionIdChanged(audioSessionId: Int) { applyVolume() }
-                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    applyVolume()
                     renderSubtitles()
-                    if (reason == Player.DISCONTINUITY_REASON_SEEK) savePosition()
                 }
-                override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
-                    applyZoom()
-
+                refreshPlaybackPresentation(p)
+            }
+            override fun onEvents(player:Player,events:Player.Events){
+                refreshPlaybackPresentation(p)
+            }
+            override fun onRenderedFirstFrame(){
+                if(player!==p || closingOnEnd)return
+                renderedFirstFrame=true
+                refreshPlaybackPresentation(p)
+            }
+            override fun onAudioSessionIdChanged(audioSessionId: Int) { if(player===p)applyVolume() }
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int){
+                if(player!==p || closingOnEnd)return
+                renderSubtitles()
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) savePosition()
+            }
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                if(player===p)applyZoom()
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                if(player!==p || isFinishing || isDestroyed || closingOnEnd)return
+                playbackFailed=true
+                status.text = "$title  •  Playback unavailable. Retry or select another audio track."
+                refreshPlaybackPresentation(p)
+                if(optionPanel==null)playerView.showController()
+                android.util.Log.w("BoltNative", "Playback error ${error.errorCodeName}")
+                if (audio != null) {
+                    Toast.makeText(this@NativePlayerActivity, "External audio failed. Select original audio or Retry.", Toast.LENGTH_LONG).show()
                 }
-                override fun onPlayerError(error: PlaybackException) {
-                    status.text = "$title  •  Playback unavailable. Retry or select another audio track."
-                    android.util.Log.w("BoltNative", "Playback error ${error.errorCodeName}")
-                    if (audio != null) {
-                        Toast.makeText(this@NativePlayerActivity, "External audio failed. Select original audio or Retry.", Toast.LENGTH_LONG).show()
-                    }
-                }
-            })
-        }
+            }
+        })
+        return p
     }
 
     private fun prepare(position: Long, shouldPlay: Boolean) {
-        if (isFinishing) return
+        if (isFinishing || closingOnEnd) return
+        sourceTransition=true
+        renderedFirstFrame=false;previouslyPresented=false;playbackFailed=false
+        setPlaybackLoading(true)
         val p = player ?: createPlayer().also { player = it; playerView.player = it }
-        // All built-in text tracks stay disabled; our independently parsed external cues are the only visible subtitles.
-        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-        playerView.subtitleView?.visibility = View.GONE
-        val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.7.1")
-            .setConnectTimeoutMs(15_000).setReadTimeoutMs(45_000)
-        val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
-        val videoItem = MediaItem.fromUri(BoltApi.stream(id))
-        val videoSrc = factory.createMediaSource(videoItem)
-        val sources = mutableListOf<MediaSource>()
-        val ext = audio
-        if (ext == null) sources.add(FilteringMediaSource(videoSrc, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO)))
-        else {
-            sources.add(FilteringMediaSource(videoSrc, C.TRACK_TYPE_VIDEO))
-            sources.add(FilteringMediaSource(factory.createMediaSource(MediaItem.fromUri(BoltApi.stream(ext.optString("id")))), C.TRACK_TYPE_AUDIO))
+        try {
+            // All built-in text tracks stay disabled; our independently parsed external cues are the only visible subtitles.
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+            playerView.subtitleView?.visibility = View.GONE
+            val http = DefaultHttpDataSource.Factory().setUserAgent("BoltServerAndroid/1.7.1")
+                .setConnectTimeoutMs(15_000).setReadTimeoutMs(45_000)
+            val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
+            val videoItem = MediaItem.fromUri(BoltApi.stream(id))
+            val videoSrc = factory.createMediaSource(videoItem)
+            val sources = mutableListOf<MediaSource>()
+            val ext = audio
+            if (ext == null) sources.add(FilteringMediaSource(videoSrc, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO)))
+            else {
+                sources.add(FilteringMediaSource(videoSrc, C.TRACK_TYPE_VIDEO))
+                sources.add(FilteringMediaSource(factory.createMediaSource(MediaItem.fromUri(BoltApi.stream(ext.optString("id")))), C.TRACK_TYPE_AUDIO))
+            }
+            val source = if (sources.size == 1) sources[0] else MergingMediaSource(*sources.toTypedArray())
+            p.setMediaSource(source, position.coerceAtLeast(0L))
+            p.playWhenReady = shouldPlay
+            p.prepare()
+        } catch(error:RuntimeException) {
+            playbackFailed=true
+            status.text="$title  •  Playback unavailable. Retry or select another audio track."
+            android.util.Log.w("BoltNative","Playback preparation error ${error.javaClass.simpleName}")
+            runCatching{p.stop()}
+        } finally {
+            sourceTransition=false
         }
-        val source = if (sources.size == 1) sources[0] else MergingMediaSource(*sources.toTypedArray())
-        p.setMediaSource(source, position.coerceAtLeast(0L))
-        p.prepare()
-        p.playWhenReady = shouldPlay
+        refreshPlaybackPresentation(p)
+        if(playbackFailed&&optionPanel==null)playerView.showController()
         refreshSubtitleUi()
         applyVolume()
         applyZoom()
@@ -708,7 +789,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun renderSubtitles() {
         val p=player ?: return
         val index=subtitleIndex
-        if (index==null || p.currentTimeline.isEmpty || p.playbackState==Player.STATE_ENDED) {
+        if (playbackLoading || index==null || p.currentTimeline.isEmpty || p.playbackState==Player.STATE_ENDED) {
             if (lastCues.isNotEmpty()) clearRenderedSubtitles()
             return
         }
@@ -911,7 +992,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun savePosition() {
         val p=player ?: return
         playWhenReady=p.playWhenReady
-        if(p.playbackState==Player.STATE_ENDED){resumeMs=0L;prefs.edit().remove(id).apply();return}
+        if(closingOnEnd || p.playbackState==Player.STATE_ENDED){resumeMs=0L;prefs.edit().remove(id).apply();return}
         // Before a real timeline is known, retain the requested initial/resume position.
         if (!p.currentTimeline.isEmpty) {
             resumeMs=p.currentPosition.coerceAtLeast(0L)

@@ -2,6 +2,11 @@ package com.example.websitetopk
 
 /** Pure state and formatting rules shared by task and library rendering. */
 internal object NativeUiLogic {
+    /** Independent opt-in flags; archive extraction never starts media sidecar jobs. */
+    fun autoExtractionFlags(audio:Boolean,subtitles:Boolean,extractZip:Boolean=false):Map<String,Boolean> =
+        mapOf("auto_extract_audio" to (audio && !extractZip),
+              "auto_extract_subtitles" to (subtitles && !extractZip))
+
     fun nextFolderPath(open: Set<String>, ancestors: List<String>, folder: String,
                        searchAutomaticallyExpanded: Boolean = false): List<String> =
         if (folder in open || searchAutomaticallyExpanded) ancestors else ancestors + folder

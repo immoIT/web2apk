@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeUiLogicTest {
+    @Test fun directExtractionFlagsAreIndependentAndDisabledForZip(){
+        assertEquals(mapOf("auto_extract_audio" to false,"auto_extract_subtitles" to false),
+            NativeUiLogic.autoExtractionFlags(false,false))
+        assertEquals(mapOf("auto_extract_audio" to true,"auto_extract_subtitles" to false),
+            NativeUiLogic.autoExtractionFlags(true,false))
+        assertEquals(mapOf("auto_extract_audio" to false,"auto_extract_subtitles" to true),
+            NativeUiLogic.autoExtractionFlags(false,true))
+        assertEquals(mapOf("auto_extract_audio" to true,"auto_extract_subtitles" to true),
+            NativeUiLogic.autoExtractionFlags(true,true))
+        assertEquals(mapOf("auto_extract_audio" to false,"auto_extract_subtitles" to false),
+            NativeUiLogic.autoExtractionFlags(true,true,extractZip=true))
+    }
     @Test fun accordionKeepsOnlySelectedFolderPath() {
         assertEquals(listOf("b"), NativeUiLogic.nextFolderPath(setOf("a","a1"), emptyList(),"b"))
         assertEquals(listOf("a","a2"), NativeUiLogic.nextFolderPath(setOf("a","a1"),listOf("a"),"a2"))

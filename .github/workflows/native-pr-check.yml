@@ -1,0 +1,39 @@
+name: Check Bolt Native PR
+
+on:
+  pull_request:
+    branches: ["build/bolt-server-native"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: android-actions/setup-android@v4
+      - name: Install required Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.10.2'
+      - name: Compile and test debug build
+        run: gradle :app:assembleDebug :app:testDebugUnitTest --no-daemon --max-workers=2 --stacktrace -PENABLE_CUSTOM_SCRIPTS=false
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bolt-native-pr-test-results
+          path: app/build/test-results/**
+          if-no-files-found: warn
+          retention-days: 7
