@@ -571,8 +571,10 @@ class MainActivity : AppCompatActivity() {
                     val taskId = d.optString("download_id")
                     tasks.remove(taskId); asked.remove(taskId); pendingPauseAcks.remove(taskId)
                     val warning=d.optString("warning").trim().take(240)
-                    if(warning.isBlank())toast("Task complete")
-                    else Toast.makeText(this@MainActivity,warning,Toast.LENGTH_LONG).show()
+                    if(warning.isBlank()){
+                        val hasAutoJobs=(d.optJSONArray("auto_extraction_jobs")?.length() ?: 0)>0
+                        toast(if(hasAutoJobs)"Download complete — automatic extraction queued" else "Task complete")
+                    }else Toast.makeText(this@MainActivity,warning,Toast.LENGTH_LONG).show()
                     refreshTaskUi()
                     if (section == "Library" || section == "Dashboard") refreshLibrary()
                 }
@@ -931,17 +933,30 @@ class MainActivity : AppCompatActivity() {
         s.emit(event, data); return true
     }
     private fun webUrl(url: String): Boolean = url.startsWith("https://", true) || url.startsWith("http://", true)
+    private fun autoExtractionOption(title:String, checked:Boolean=false) =
+        CheckBox(widgetContext).apply {
+            text=title;setTextColor(white);isChecked=checked
+            buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+        }
     private fun renderTransferForm(torrent: Boolean, parent: LinearLayout = content) {
         val panel=card()
         sectionHeader(panel,if(torrent) "∩" else "↗", if(torrent) "Torrent Downloader" else "Direct URL Downloader", if(torrent) info else accent)
         val link = input(if (torrent) "Paste Magnet Link" else "http://example.com/video.mp4", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val autoAudio=autoExtractionOption("Auto extract audio")
+        val autoSubtitles=autoExtractionOption("Auto extract subtitles")
         inputRow(panel,link,"↓",if(torrent)info else accent) {
             val url = link.text.toString().trim()
             val valid = if (torrent) url.startsWith("magnet:", true) || webUrl(url) && Uri.parse(url).path.orEmpty().lowercase().endsWith(".torrent") else webUrl(url)
             if (!valid) { toast("Enter a valid URL"); return@inputRow }
-            if (emit("start_download", BoltApi.json("url" to url, "mode" to if (torrent) "torrent" else "direct", "filename_mode" to "auto", "extract_zip" to false))) {
+            val payload=BoltApi.json("url" to url, "mode" to if (torrent) "torrent" else "direct", "filename_mode" to "auto", "extract_zip" to false)
+            if(!torrent) NativeUiLogic.autoExtractionFlags(autoAudio.isChecked,autoSubtitles.isChecked)
+                .forEach{(key,value)->payload.put(key,value)}
+            if (emit("start_download", payload)) {
                 if(section!="Dashboard") navigate("Tasks") else toast("Task requested — select options in Active Tasks")
             }
+        }
+        if(!torrent) {
+            panel.addView(autoAudio);panel.addView(autoSubtitles)
         }
         parent.addView(panel)
     }
@@ -1145,10 +1160,21 @@ class MainActivity : AppCompatActivity() {
             val c=card()
             c.addView(label("DOWNLOAD DETAILS",12,accent,true))
             val name=input("Filename",data.optString("filename"))
-            val extract=CheckBox(widgetContext).apply {text="Extract ZIP";setTextColor(white);isChecked=data.optBoolean("default_extract_zip");buttonTintList=android.content.res.ColorStateList.valueOf(accent)}
-            c.addView(name);c.addView(extract);body.addView(c)
+            val extract=autoExtractionOption("Extract ZIP",data.optBoolean("default_extract_zip"))
+            val autoAudio=autoExtractionOption("Auto extract audio",data.optBoolean("default_auto_extract_audio"))
+            val autoSubtitles=autoExtractionOption("Auto extract subtitles",data.optBoolean("default_auto_extract_subtitles"))
+            fun updateAutoOptions() {
+                autoAudio.isEnabled=!extract.isChecked
+                autoSubtitles.isEnabled=!extract.isChecked
+            }
+            updateAutoOptions()
+            extract.setOnCheckedChangeListener { _,_ -> updateAutoOptions() }
+            c.addView(name);c.addView(extract);c.addView(autoAudio);c.addView(autoSubtitles);body.addView(c)
             screenActions(wrap,"Later","Download") {
-                submitted=emit("confirm_direct_download",BoltApi.json("download_id" to id,"custom_filename" to name.text.toString(),"extract_zip" to extract.isChecked))
+                val payload=BoltApi.json("download_id" to id,"custom_filename" to name.text.toString(),"extract_zip" to extract.isChecked)
+                NativeUiLogic.autoExtractionFlags(autoAudio.isChecked,autoSubtitles.isChecked,extract.isChecked)
+                    .forEach{(key,value)->payload.put(key,value)}
+                submitted=emit("confirm_direct_download",payload)
                 if(submitted)dismissPanel()
             }
             presentPanel(wrap,close);return

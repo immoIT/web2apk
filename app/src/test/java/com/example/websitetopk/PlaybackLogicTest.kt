@@ -4,6 +4,40 @@ import org.junit.Test
 import org.junit.Assert.*
 
 class PlaybackLogicTest {
+    @Test fun initialVideoLoaderWaitsForActualPlaybackAndFirstFrame() {
+        val ready=PlaybackLogic.Phase.READY
+        val preparing=PlaybackLogic.Phase.PREPARING
+        assertTrue(PlaybackLogic.presentation(preparing,true,false,false,false,false).loading)
+        assertTrue(PlaybackLogic.presentation(ready,true,false,true,true,false).loading)
+        assertTrue(PlaybackLogic.presentation(ready,true,true,true,false,false).loading)
+        assertFalse(PlaybackLogic.presentation(ready,true,true,true,true,false).loading)
+    }
+    @Test fun audioOnlyAndRestoredPauseCanRevealControlsWithoutVideoFrame() {
+        val ready=PlaybackLogic.Phase.READY
+        assertTrue(PlaybackLogic.presentation(ready,true,false,false,false,false).loading)
+        assertFalse(PlaybackLogic.presentation(ready,true,true,false,false,false).loading)
+        assertFalse(PlaybackLogic.presentation(ready,false,false,true,false,false).loading)
+        assertFalse(PlaybackLogic.presentation(ready,true,false,true,false,false,playbackSuppressed=true).loading)
+    }
+    @Test fun bufferWhilePlayingShowsLoaderButRecoveredOrPausedPlaybackDoesNot() {
+        val buffering=PlaybackLogic.Phase.BUFFERING
+        val ready=PlaybackLogic.Phase.READY
+        assertTrue(PlaybackLogic.presentation(buffering,true,false,true,true,true).loading)
+        assertFalse(PlaybackLogic.presentation(buffering,false,false,true,true,true).loading)
+        assertFalse(PlaybackLogic.presentation(ready,true,true,true,true,true).loading)
+        assertFalse(PlaybackLogic.presentation(ready,false,false,true,true,true).loading)
+    }
+    @Test fun onlyEndedPlaybackClosesAndErrorsNeverTrapControls() {
+        val ended=PlaybackLogic.Phase.ENDED
+        assertEquals(PlaybackLogic.Presentation(false,true),
+            PlaybackLogic.presentation(ended,true,false,true,true,true))
+        for(phase in PlaybackLogic.Phase.entries){
+            assertEquals(PlaybackLogic.Presentation(false,false),
+                PlaybackLogic.presentation(phase,true,false,true,false,false,failed=true))
+        }
+        assertFalse(PlaybackLogic.presentation(PlaybackLogic.Phase.READY,false,false,true,true,true).close)
+        assertFalse(PlaybackLogic.presentation(PlaybackLogic.Phase.BUFFERING,true,false,true,true,true).close)
+    }
     @Test fun newLaunchHonorsStartBeginning() {
         assertEquals(0L,PlaybackLogic.initialPosition(true,90_000L))
         assertEquals(90_000L,PlaybackLogic.initialPosition(false,90_000L))

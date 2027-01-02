@@ -5,6 +5,22 @@ import kotlin.math.roundToInt
 
 /** Pure playback decisions, shared by the player and JVM regression tests. */
 internal object PlaybackLogic {
+    enum class Phase { PREPARING, BUFFERING, READY, ENDED }
+    data class Presentation(val loading:Boolean,val close:Boolean=false)
+
+    /** Initial video waits for a rendered frame and actual play; audio-only waits for actual play.
+     * Restored pause/suppression and playback errors must expose recovery controls. */
+    fun presentation(phase:Phase,playRequested:Boolean,isPlaying:Boolean,videoSelected:Boolean,
+                     frameRendered:Boolean,previouslyPresented:Boolean,failed:Boolean=false,
+                     playbackSuppressed:Boolean=false):Presentation = when {
+        failed -> Presentation(false)
+        phase==Phase.ENDED -> Presentation(false,true)
+        phase==Phase.PREPARING -> Presentation(true)
+        phase==Phase.BUFFERING -> Presentation(!previouslyPresented || playRequested)
+        previouslyPresented || !playRequested || playbackSuppressed -> Presentation(false)
+        else -> Presentation(!isPlaying || (videoSelected && !frameRendered))
+    }
+
     enum class DisplayMode(val label: String) {
         FIT("Fit"), FILL("Fill"), ZOOM("Zoom");
         fun next(): DisplayMode = when(this) { FIT -> FILL; FILL -> ZOOM; ZOOM -> FIT }
